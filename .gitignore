@@ -613,3 +613,19 @@ python/url_gen
 
 
 *_container.pt
+
+# Build products, caches and run outputs of the Python harness
+build/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+runs/
+results/
+figures/
+*.csv
+*.npy
+*.npz
+*.bin
+*.png
+*.pdf
+*.ipynb
