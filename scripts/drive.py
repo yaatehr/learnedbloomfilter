@@ -14,7 +14,9 @@ Behaviour:
   environment (``python -m lbf.envcheck --stage train`` and ``--stage eval``,
   each launched with ``lbf.envcheck.stage_environment``). The results are
   written to the experiment manifest
-  ``$LBF_OUT/runs/<dataset>/experiment.<experiment>.json``, compared with the
+  ``$LBF_OUT/runs/<tree>/experiment.<experiment>.json`` (``<tree>`` is the
+  dataset name, followed by a dot and the variant for a variant other than
+  the standard one), compared with the
   canary file when one is given, and handed to every stage process of the
   invocation (``--probes``). A difference from the canary file is recorded
   and printed; it does not stop new model runs, whose rows carry the
@@ -249,7 +251,8 @@ class _Driver:
 
     def name(self, index: int) -> str:
         model_run = self.model_runs[index]
-        return f"{model_run.dataset} n={self.resolved[index]} seed={model_run.seed} {model_run.model.name}"
+        tree = self.run.run_tree(model_run.dataset, model_run.variant)
+        return f"{tree} n={self.resolved[index]} seed={model_run.seed} {model_run.model.name}"
 
     def directory(self, index: int) -> Path:
         return self.run.run_dir(self.dirs, self.model_runs[index], self.resolved[index])
@@ -325,9 +328,8 @@ class _Driver:
         )
         log_dir = self.dirs.out / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / (
-            f"{model_run.dataset}__{self.resolved[index]}__{model_run.seed}__{model_run.model.name}.{stage}.log"
-        )
+        tree = self.run.run_tree(model_run.dataset, model_run.variant)
+        log_path = log_dir / f"{tree}__{self.resolved[index]}__{model_run.seed}__{model_run.model.name}.{stage}.log"
         with open(log_path, "ab") as log:
             log.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {' '.join(command)}\n".encode())
             log.flush()

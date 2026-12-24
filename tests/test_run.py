@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 
 import lbf
-from lbf import data, envcheck, protocol, report, run
+from lbf import data, envcheck, protocol, report, run, train
 
 from conftest import REPO_ROOT, SYNTHETIC_CONFIG, directory_environ, drive_subprocess, write_config
 
@@ -1173,6 +1173,68 @@ def test_rows_of_a_changed_config_are_kept_as_superseded(tmp_path, one_worker_ru
     assert driver.drive(other_path, workers=1) == driver.EXIT_CONFIG
     assert "holds the rows of experiment 'synth'" in (out / "logs" / "syn__200__1__ngram_d8.train.log").read_text()
     assert tree_bytes(directory) == current and len(list((out / "runs" / "superseded").rglob("rows.csv"))) == 1
+
+
+def test_the_unseen_variant_trains_on_the_keys_outside_the_filter(tmp_path, one_worker_run, in_process_driver):
+    config = small_config(key_counts=[200])
+    config["name"], config["variant"] = "synth_unseen", "unseen"
+    config_path = write_config(tmp_path, config)
+    out = tmp_path / "out"
+    driver = in_process_driver(out)
+    assert driver.drive(config_path, workers=1) == 0
+
+    # Its runs live in a tree of their own; nothing is written to the tree of
+    # the standard variant.
+    directory = out / "runs" / "syn.unseen" / "200" / "1" / "ngram_d8"
+    assert not (out / "runs" / "syn").exists()
+    assert json.loads((out / "runs" / "syn.unseen" / "experiment.synth_unseen.json").read_text())["complete"] is True
+    manifest = json.loads((directory / "manifest.json").read_text())
+    rows = rows_text(directory / "rows.csv")
+    total = int(rows[0]["n_keys_total"])
+    assert manifest["run"]["variant"] == "unseen"
+    assert manifest["training"]["n_keys_trained"] == total - 200
+    training = train.train_config_from(config["training"])
+    assert manifest["training"]["steps"] == train.steps_for(total - 200, training)
+    assert {row["variant"] for row in rows} == {"unseen"} and {row["n"] for row in rows} == {"200"}
+    # The filter still holds every one of its 200 keys.
+    checked = manifest["checks"]["zero_fn"]["int8"]
+    assert checked and all(record["n_keys"] == 200 for record in checked.values())
+
+    # The model differs from the one trained on the filter's own keys.
+    standard = one_worker_run.out / "runs" / "syn" / "200" / "1" / "ngram_d8" / "model.i8.lbfm"
+    assert (directory / "model.i8.lbfm").read_bytes() != standard.read_bytes()
+
+    # The two key sets partition the key list.
+    dirs = run.Dirs(out=out, data=one_worker_run.data, cache=one_worker_run.cache)
+    dataset, _, root = run.load_run_dataset(config, 1, dirs, run.result_code_hash())
+    split = run._load_split(config, dataset, 1, root)
+    filter_idx, train_idx = run.key_sets(config, dataset, split, 200)
+    assert filter_idx.tolist() == split.key_perm[:200].tolist()
+    assert sorted(filter_idx.tolist() + train_idx.tolist()) == list(range(total))
+    same, also = run.key_sets(small_config(), dataset, split, 200)
+    assert same.tolist() == also.tolist() == filter_idx.tolist()
+    with pytest.raises(lbf.DataAssertionError):
+        run.key_sets(config, dataset, split, total)
+
+    # The report takes the experiment as it does any other.
+    report.check_against_config(report.collect(out / "runs"), config)
+
+
+def test_the_unseen_variant_has_no_top_key_count_and_its_own_paths(tmp_path):
+    config = small_config()
+    config["variant"] = "unseen"
+    with pytest.raises(lbf.FormatError, match="key_counts"):
+        run.validate_config(config)
+    config["key_counts"] = [200]
+    run.validate_config(config)
+    (model_run,) = [r for r in run.enumerate_model_runs(config) if r.model.name == "ngram_d8"]
+    (standard,) = [r for r in run.enumerate_model_runs(small_config(key_counts=[200])) if r.model.name == "ngram_d8"]
+    dirs = run.Dirs(out=tmp_path / "o", data=tmp_path / "d", cache=tmp_path / "c")
+    assert model_run.variant == "unseen" and standard.variant == "standard"
+    assert run.run_dir(dirs, model_run, 200) == tmp_path / "o" / "runs" / "syn.unseen" / "200" / "1" / "ngram_d8"
+    assert run.run_dir(dirs, standard, 200) == tmp_path / "o" / "runs" / "syn" / "200" / "1" / "ngram_d8"
+    assert run.lock_path(dirs, model_run, 200) != run.lock_path(dirs, standard, 200)
+    assert run.experiment_manifest_path(dirs, config).parent.name == "syn.unseen"
 
 
 def test_runs_on_a_replaced_stored_dataset_are_not_resumed(tmp_path, one_worker_run, in_process_driver, probes_file):

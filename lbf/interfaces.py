@@ -290,7 +290,7 @@ SHA-256 of the canonical JSON of the whole object (`lbf.run.config_hash`).
 | `schema` | int | 1 |
 | `name` | str | experiment name (`[a-z0-9_]+`); the `experiment` column and the name of the experiment manifest |
 | `reporting` | bool | a reporting config does not start without a code commit id; a config that is not one does not start at a seed of `lbf.run.REPORTING_SEEDS` (`lbf.run.check_startable`). Validation accepts both, so a draft of a reporting config can be checked |
-| `variant` | str | `"standard"`. Other variants are added when they are implemented |
+| `variant` | str | `"standard"`, or `"unseen"`: the filter is built for K_n as usual, the model is trained on all other keys (`lbf.run.key_sets`); steps, key epochs and budget flag follow the number of keys trained on; `"all"` is not a key count; the runs live under `runs/<dataset>.unseen/` (`lbf.run.run_tree`); the sample of key-source strings outside the filter then consists of keys the model was trained on, and the scores of all training keys are cached as the set `trained_keys` |
 | `label` | str | free text on one line, copied to the `label` column |
 | `dataset` | object | see below |
 | `split` | object | `{"type": "grouped" | "item"}` |
@@ -333,7 +333,10 @@ training stage and the evaluation stage (`lbf.run.train_stage`,
 `eval_stage`), each started with the frozen variables of its stage.
 
 Run directory: `$LBF_OUT/runs/<dataset name>/<n>/<seed>/<model name>/`, with
-`n` the resolved key count (never `"all"`).
+`n` the resolved key count (never `"all"`). For a variant other than the
+standard one the first component is `<dataset name>.<variant>`
+(`lbf.run.run_tree`); lock names and the cached score directories carry the
+variant in the same way, so two variants never share a run directory.
 
 ```
 manifest.json
@@ -407,6 +410,7 @@ to `rescore.json` (`mode`, `eval_env`, `recorded_eval_env`, `canary`, and the
 compared cells).
 
 Experiment manifest `$LBF_OUT/runs/<dataset name>/experiment.<name>.json`
+(under `<dataset name>.<variant>` for a variant other than the standard one)
 (driver): the config verbatim, `config_hash`, `code_hash`, `code_commit`,
 `reporting`, `model_runs`, `model_runs_complete`, `expected_rows`,
 `complete`, and one record per driver invocation: start and end time,
@@ -741,7 +745,7 @@ Choices that are fixed here.
 23. Break-even text forms are fixed in `protocol.BreakEven`; a sweep with
     neither a "loses" nor a "wins" cell has both ends `"unresolved"`.
 24. Config: every key required, unknown keys rejected, hash over the whole
-    object. Schema 1 knows only the `standard` variant.
+    object. Schema 1 knows the variants `standard` and `unseen`.
 25. Locks and the pause flag live outside `runs/`. The throughput guard is
     applied when training ends, against `runtime.throughput_reference`.
 26. The reference-line constant for the classical Bloom filter is the literal

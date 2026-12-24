@@ -75,9 +75,12 @@ RESULT_CODE_FILES = (
 )
 
 VARIANT_STANDARD = "standard"
-#: Variants a schema-1 config may name. Further variants (the unseen-keys
-#: experiment) are added when they are implemented.
-VARIANTS = (VARIANT_STANDARD,)
+#: The filter is built for keys the model was not trained on: the filter's
+#: keys are K_n (the first n keys of the seed's permutation, as in the
+#: standard variant) and the model is trained on all other keys.
+VARIANT_UNSEEN = "unseen"
+#: Variants a schema-1 config may name.
+VARIANTS = (VARIANT_STANDARD, VARIANT_UNSEEN)
 
 #: Seeds reserved for reporting runs. A config that is not marked
 #: ``reporting`` may name them (a draft of a reporting config validates), but
@@ -284,6 +287,11 @@ def validate_config(config: Any) -> None:
         _check_key_count(count, "config key 'key_counts'")
     if len({str(count) for count in key_counts}) != len(key_counts):
         raise lbf.FormatError("config key 'key_counts': an entry is listed twice")
+    if config["variant"] == VARIANT_UNSEEN and "all" in key_counts:
+        raise lbf.FormatError(
+            "config key 'key_counts': the unseen variant trains on the keys outside the filter, "
+            "so \"all\" cannot be a key count"
+        )
 
     targets = config["targets"]
     if not isinstance(targets, list) or not targets:
@@ -478,6 +486,7 @@ class ModelRun:
         n: key-grid entry as written in the config (an integer or ``"all"``).
         seed: run seed.
         model: the model's spec.
+        variant: the config's ``variant``.
     """
 
     experiment: str
@@ -485,6 +494,7 @@ class ModelRun:
     n: int | str
     seed: int
     model: ModelSpec
+    variant: str = VARIANT_STANDARD
 
 
 def enumerate_model_runs(config: Mapping[str, Any]) -> list[ModelRun]:
@@ -500,7 +510,7 @@ def enumerate_model_runs(config: Mapping[str, Any]) -> list[ModelRun]:
             for spec in specs:
                 if spec.key_counts is not None and count not in spec.key_counts:
                     continue
-                runs.append(ModelRun(config["name"], config["dataset"]["name"], count, seed, spec))
+                runs.append(ModelRun(config["name"], config["dataset"]["name"], count, seed, spec, config["variant"]))
     return runs
 
 
@@ -801,17 +811,57 @@ def resolve_dirs(environ: Mapping[str, str] | None = None, code_dir: Path | None
     return dirs
 
 
+def run_tree(dataset: str, variant: str) -> str:
+    """Name of the directory under ``runs/`` (and prefix of lock and cache
+    names) that holds the runs of a dataset under a variant: the dataset name
+    for the standard variant, ``f"{dataset}.{variant}"`` otherwise. A dataset
+    name contains no dot, so the two never collide."""
+    return dataset if variant == VARIANT_STANDARD else f"{dataset}.{variant}"
+
+
 def run_dir(dirs: Dirs, run: ModelRun, n_resolved: int) -> Path:
     """Run directory:
-    ``dirs.out / "runs" / run.dataset / str(n_resolved) / str(run.seed) /
-    run.model.name``."""
-    return dirs.out / "runs" / run.dataset / str(int(n_resolved)) / str(run.seed) / run.model.name
+    ``dirs.out / "runs" / run_tree(run.dataset, run.variant) / str(n_resolved)
+    / str(run.seed) / run.model.name``."""
+    tree = run_tree(run.dataset, run.variant)
+    return dirs.out / "runs" / tree / str(int(n_resolved)) / str(run.seed) / run.model.name
 
 
 def experiment_manifest_path(dirs: Dirs, config: Mapping[str, Any]) -> Path:
     """Experiment manifest written by the driver:
-    ``dirs.out / "runs" / <dataset name> / f"experiment.{name}.json"``."""
-    return dirs.out / "runs" / config["dataset"]["name"] / f"experiment.{config['name']}.json"
+    ``dirs.out / "runs" / run_tree(dataset name, variant) /
+    f"experiment.{name}.json"``."""
+    tree = run_tree(config["dataset"]["name"], config["variant"])
+    return dirs.out / "runs" / tree / f"experiment.{config['name']}.json"
+
+
+def key_sets(config: Mapping[str, Any], dataset: Any, split: Any, n: int) -> tuple[Any, Any]:
+    """The keys of the filter and the keys the model is trained on, as index
+    arrays into ``dataset.keys``: ``(filter_idx, train_idx)``.
+
+    Standard variant: both are K_n (``lbf.data.key_subset``). Unseen variant:
+    the filter's keys are K_n and the model's keys are all the others, in the
+    order of the seed's key permutation; the two are checked to be disjoint
+    and to cover the key list.
+
+    Raises:
+        lbf.DataAssertionError: the unseen variant with no key left to train
+            on, or with overlapping key sets.
+    """
+    import numpy as np
+
+    from lbf import data
+
+    filter_idx = np.asarray(data.key_subset(split, n))
+    if config["variant"] == VARIANT_STANDARD:
+        return filter_idx, filter_idx
+    train_idx = np.array(split.key_perm[int(n):], dtype=np.int64)
+    if train_idx.shape[0] == 0:
+        raise lbf.DataAssertionError(f"key count {n}: no key is left to train on in the unseen variant")
+    total = int(split.key_perm.shape[0])
+    if np.intersect1d(filter_idx, train_idx).shape[0] or filter_idx.shape[0] + train_idx.shape[0] != total:
+        raise lbf.DataAssertionError("the filter's keys and the model's training keys are not a partition of the keys")
+    return filter_idx, train_idx
 
 
 # ---------------------------------------------------------------------------
@@ -899,8 +949,10 @@ def _file_records(directory: Path) -> dict[str, dict[str, Any]]:
 
 def lock_path(dirs: Dirs, run: ModelRun, n_resolved: int) -> Path:
     """Lock file of a model run:
-    ``dirs.out / "locks" / f"{dataset}__{n}__{seed}__{model}.lock"``."""
-    return dirs.out / "locks" / f"{run.dataset}__{int(n_resolved)}__{run.seed}__{run.model.name}.lock"
+    ``dirs.out / "locks" / f"{tree}__{n}__{seed}__{model}.lock"`` with
+    ``tree = run_tree(run.dataset, run.variant)``."""
+    tree = run_tree(run.dataset, run.variant)
+    return dirs.out / "locks" / f"{tree}__{int(n_resolved)}__{run.seed}__{run.model.name}.lock"
 
 
 def _process_start_ticks(pid: int) -> int | None:
@@ -1457,12 +1509,16 @@ def train_stage(
     batch_seed = data.derive_seed(run.seed, "batch")
     model = models.build_model(spec, kind, init_seed)
 
-    key_index = np.asarray(data.key_subset(split, n))
+    # The keys the model sees: K_n itself, or (unseen variant) every other key.
+    # The step count, key epochs and budget flag follow the number of keys
+    # trained on.
+    _, key_index = key_sets(config, dataset, split, n)
+    n_trained = int(key_index.shape[0])
     key_features = _take_rows(_features(root, model, dataset, "keys"), key_index)
     nonkey_features = _take_rows(_features(root, model, dataset, "nonkeys"), np.asarray(split.train_idx))
 
     train_cfg = train.train_config_from(config["training"])
-    steps = train.steps_for(n, train_cfg)
+    steps = train.steps_for(n_trained, train_cfg)
     log = train.train(model, key_features, nonkey_features, steps, batch_seed, train_cfg)
 
     for precision in spec.precisions:
@@ -1487,7 +1543,8 @@ def train_stage(
         "code_hash": code_hash,
         "code_commit": code_commit or None,
         "reporting": config["reporting"],
-        "run": {"dataset": run.dataset, "n": n, "n_config": run.n, "seed": run.seed, "model": spec.name},
+        "run": {"dataset": run.dataset, "variant": run.variant, "n": n, "n_config": run.n, "seed": run.seed,
+                "model": spec.name},
         "model": {
             "name": spec.name, "type": spec.type, "embedding": spec.embedding, "hidden": spec.hidden,
             "log2_d": spec.log2_d, "window": spec.window, "precisions": list(spec.precisions),
@@ -1501,8 +1558,9 @@ def train_stage(
         "split": {"type": split.split_type, "stats": dict(split.stats)},
         "training": {
             "steps": steps,
-            "key_epochs": train.key_epochs(steps, n, train_cfg),
-            "budget_flag": train.budget_flag(n, train_cfg),
+            "n_keys_trained": n_trained,
+            "key_epochs": train.key_epochs(steps, n_trained, train_cfg),
+            "budget_flag": train.budget_flag(n_trained, train_cfg),
             "init_seed": init_seed,
             "batch_seed": batch_seed,
             "wall_s": log.wall_s,
@@ -1576,15 +1634,21 @@ def _prepare_eval(
         raise lbf.FormatError(f"{directory}: the model was trained at another code commit")
 
     seed = run.seed
-    key_index = np.asarray(data.key_subset(split, n))
+    key_index, trained_index = key_sets(config, dataset, split, n)
     sets: dict[str, tuple[str, Any]] = {
         "keys": ("keys", key_index),
         "val": ("nonkeys", np.asarray(split.val_idx)),
         "test": ("nonkeys", np.asarray(split.test_idx)),
     }
+    # The fixed sample of key-source strings outside the filter. In the unseen
+    # variant these are keys the model was trained on.
     uninserted = data.uninserted_indices(split, n, protocol.N_UNINSERTED)
     if uninserted.shape[0]:
         sets["uninserted"] = ("keys", uninserted)
+    if config["variant"] == VARIANT_UNSEEN:
+        # Scored and cached for analyses of the gap between the keys the
+        # model saw and the filter's keys; no cell metric reads it.
+        sets["trained_keys"] = ("keys", trained_index)
     for extra in sorted(dataset.extras):
         sets[f"extra_{extra}"] = (f"extra_{extra}", None)
 
@@ -1649,7 +1713,8 @@ def _score_sets(ctx: _EvalContext, precision: str, eval_env: str) -> tuple[Any, 
         raise lbf.FormatError(f"{model_path}: a model for {scorer.kind_name} strings, dataset kind {ctx.dataset.kind}")
 
     scores: dict[str, Any] = {}
-    score_dir = ctx.root / f"seed{ctx.run.seed}" / "scores" / str(ctx.n) / ctx.run.model.name / short
+    scores_name = run_tree("scores", ctx.config["variant"])
+    score_dir = ctx.root / f"seed{ctx.run.seed}" / scores_name / str(ctx.n) / ctx.run.model.name / short
     record: dict[str, Any] = {
         "model_sha256": model_sha, "eval_env": eval_env,
         "config_hash": ctx.manifest["config_hash"], "code_hash": ctx.manifest["code_hash"], "sets": {},
