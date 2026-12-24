@@ -6,7 +6,7 @@
   "label": "",
   "dataset": {"kind": "stored", "name": "d1", "path": "d1"},
   "split": {"type": "grouped"},
-  "seeds": [101],
+  "seeds": [1000],
   "key_counts": ["all"],
   "targets": ["1/20", "1/100"],
   "delta": 0.001,

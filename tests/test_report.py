@@ -49,9 +49,15 @@ def make_row(**values):
         backup_bits_per_key=5.0, bloom_bits_per_key=10.0, n_star=800.0,
         cond_lhs=1.0, cond_rhs=2.0, cond_holds=True, seed_win=True, seed_lose=False,
         base_target_k=7, base_target_m=9586, base_target_bits=9848, base_target_fpr_analytic=0.01,
-        base_target_fp_test=199, base_target_fp_random=10012, base_target_sha256="b" * 64,
+        base_target_fp_test=199, base_target_fpr_test=199 / 20000,
+        base_target_test_cp_lo=0.0086, base_target_test_cp_hi=0.0114,
+        base_target_fp_random=10012, base_target_fpr_random=10012 / 1000000,
+        base_target_random_cp_lo=0.0098, base_target_random_cp_hi=0.0102, base_target_sha256="b" * 64,
         base_hat_k=7, base_hat_m=9586, base_hat_bits=10000, base_hat_fpr_analytic=0.01,
-        base_hat_fp_test=204, base_hat_fp_random=9987, base_hat_sha256="c" * 64,
+        base_hat_fp_test=204, base_hat_fpr_test=204 / 20000,
+        base_hat_test_cp_lo=0.0088, base_hat_test_cp_hi=0.0117,
+        base_hat_fp_random=9987, base_hat_fpr_random=9987 / 1000000,
+        base_hat_random_cp_lo=0.0098, base_hat_random_cp_hi=0.0102, base_hat_sha256="c" * 64,
         n_random=1000000, selfcheck="pass", uninserted_n=4000, uninserted_present=2100,
         train_env="aaaaaaaaaaaa", eval_env="bbbbbbbbbbbb", chunk_invariant=True,
         aten_capability="AVX2", cpu_model="test cpu", config_hash="1" * 64, code_hash="2" * 64,
@@ -101,7 +107,11 @@ def test_the_columns_are_the_four_groups_in_order():
                  "rho", "rho_fuse", "base_target_bits", "base_hat_bits", "selfcheck", "uninserted_present",
                  "backup_only", "n_star", "seed_win", "train_seqs_per_s", "train_env", "eval_env",
                  "chunk_invariant", "aten_capability", "cpu_model", "config_hash", "code_hash", "code_commit",
-                 "data_sha256"):
+                 "data_sha256",
+                 "base_target_fpr_test", "base_target_test_cp_lo", "base_target_test_cp_hi",
+                 "base_target_fpr_random", "base_target_random_cp_lo", "base_target_random_cp_hi",
+                 "base_hat_fpr_test", "base_hat_test_cp_lo", "base_hat_test_cp_hi",
+                 "base_hat_fpr_random", "base_hat_random_cp_lo", "base_hat_random_cp_hi"):
         assert name in report.COLUMNS, name
 
 
@@ -230,6 +240,73 @@ def test_rows_of_different_evaluation_environments_need_the_flag(tmp_path):
         {"train_env": "aaaaaaaaaaaa", "eval_env": "bbbbbbbbbbbb", "rows": 1},
         {"train_env": "aaaaaaaaaaaa", "eval_env": "cccccccccccc", "rows": 2},
     ]
+
+
+def _refused_everywhere(tmp_path, frame, match):
+    """Every aggregate refuses the frame; there is no flag that lets it through."""
+    for flag in (False, True):
+        with pytest.raises(report.AggregationError, match=match):
+            report.check_combinable(frame, allow_mixed_eval_env=flag)
+    for baseline in report.BASELINES:
+        for table in (report.config_table, report.family_table, report.break_even_table):
+            with pytest.raises(report.AggregationError, match=match):
+                table(frame, baseline)
+        with pytest.raises(report.AggregationError, match=match):
+            report.family_table(frame, baseline, common_configs_only=True)
+        with pytest.raises(report.AggregationError, match=match):
+            report.figure_ratio(frame, tmp_path / "r.png", "ds", "1/100", baseline)
+    with pytest.raises(report.AggregationError, match=match):
+        report.figure_pareto(frame, tmp_path / "p.png", "ds", 1000)
+    assert not (tmp_path / "p.png").exists() and not (tmp_path / "r.png").exists()
+
+
+def test_rows_of_two_configs_under_one_dataset_are_not_pooled(tmp_path):
+    # Two experiments that write under the same dataset name with other
+    # seeds: without the rule their rows would form one five-seed cell.
+    first = [with_ratio(0.9, seed=seed) for seed in (101, 102, 103)]
+    second = [with_ratio(0.8, seed=seed, experiment="pilot", config_hash="4" * 64) for seed in (104, 105)]
+    frame = frame_of(tmp_path, first + second)
+    _refused_everywhere(tmp_path, frame, "different configs")
+    with pytest.raises(report.AggregationError, match="exp, pilot"):
+        report.check_combinable(frame)
+
+    # The same experiment name under two config hashes (an edited config).
+    edited = [with_ratio(0.8, seed=seed, config_hash="4" * 64) for seed in (104, 105)]
+    _refused_everywhere(tmp_path, frame_of(tmp_path, first + edited), "different configs")
+
+    # One experiment at a time is fine, and so are two experiments on two
+    # datasets or two variants of one dataset.
+    for name, seeds in (("exp", "101 102 103"), ("pilot", "104 105")):
+        part = report.select_experiment(frame, name)
+        assert set(part["experiment"]) == {name}
+        (record,) = records(report.config_table(part))
+        assert record["seeds"] == seeds
+    with pytest.raises(report.AggregationError, match="no row of experiment 'other'"):
+        report.select_experiment(frame, "other")
+    elsewhere = [with_ratio(0.8, seed=seed, experiment="pilot", config_hash="4" * 64, dataset="ds2",
+                            data_sha256="5" * 64) for seed in (104, 105)]
+    assert len(report.config_table(frame_of(tmp_path, first + elsewhere))) == 2
+    varied = [with_ratio(0.8, seed=seed, experiment="pilot", config_hash="4" * 64, variant="other")
+              for seed in (104, 105)]
+    assert len(report.config_table(frame_of(tmp_path, first + varied))) == 2
+
+
+def test_rows_of_two_versions_of_a_dataset_are_not_pooled(tmp_path):
+    # The stored dataset was replaced between two seeds: same dataset name,
+    # same config, another data digest.
+    frame = frame_of(tmp_path, [with_ratio(0.9), with_ratio(0.9, seed=102, data_sha256="6" * 64)])
+    _refused_everywhere(tmp_path, frame, "different data digests")
+    # Not per variant: one dataset name is one version of the data.
+    frame = frame_of(tmp_path, [
+        with_ratio(0.9), with_ratio(0.9, seed=102, data_sha256="6" * 64, variant="other", config_hash="4" * 64),
+    ])
+    with pytest.raises(report.AggregationError, match="different data digests"):
+        report.check_combinable(frame)
+
+
+def test_rows_of_two_split_types_are_not_pooled(tmp_path):
+    frame = frame_of(tmp_path, [with_ratio(0.9), with_ratio(0.9, seed=102, split_type="item")])
+    _refused_everywhere(tmp_path, frame, "split types")
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +616,94 @@ def test_a_figure_is_rebuilt_from_the_csv_alone(built, tmp_path):
         report.figure_ratio(frame, alone / "none.png", "other", "1/10")
 
 
+def test_no_row_is_left_out_of_the_ratio_figure_uncounted(tmp_path):
+    def cell_rows(n, seeds=(101, 102, 103), **special):
+        rows = []
+        for seed in seeds:
+            rows.append(special[f"s{seed}"](n=n, seed=seed) if f"s{seed}" in special else with_ratio(0.9, n=n, seed=seed))
+        return rows
+
+    plain = cell_rows(1000) + cell_rows(3000) + cell_rows(9000)
+    counts = report.figure_ratio(frame_of(tmp_path, plain), tmp_path / "plain.png", "ds", "1/100")
+    assert counts == {"rows": 9, "points": 9, "to_zero": 0, "no_point": 0, "off_scale": 0, "not_built": 0}
+
+    rows = (
+        cell_rows(
+            1000,
+            # Optimistic ratio 0: the lower end of the FPR interval is 0.
+            s101=lambda **k: make_row(rho=0.8, rho_plus=0.85, rho_minus=0.0, eps_lo=0.0, seed_lose=False, **k),
+            # No false positive on the test pool: no point ratio.
+            s102=lambda **k: make_row(rho=None, rho_plus=1.3, rho_minus=0.0, eps_hat=0.0, eps_lo=0.0,
+                                      test_fp_model=0, test_fp_backup=0, seed_win=False, **k),
+        )
+        + cell_rows(
+            3000,
+            # Measured FPR 1: no filter can be sized.
+            s101=lambda **k: make_row(rho=float("inf"), rho_plus=float("inf"), rho_minus=1.2,
+                                      seed_win=False, seed_lose=True, **k),
+            # A point ratio whose conservative version is infinite.
+            s102=lambda **k: make_row(rho=1.1, rho_plus=float("inf"), rho_minus=1.05, seed_win=False,
+                                      seed_lose=True, **k),
+            # No filter built.
+            s103=lambda **k: make_row(status="infeasible", rho=None, rho_plus=None, rho_minus=None,
+                                      seed_win=None, seed_lose=None, **k),
+        )
+        + cell_rows(9000)
+    )
+    frame = frame_of(tmp_path, rows)
+    for baseline in report.BASELINES:
+        point, plus, minus = report.RATIO_COLUMNS[baseline]
+        changed = frame.copy()
+        if baseline == report.BASELINE_FUSE:
+            for ours, theirs in zip((point, plus, minus), report.RATIO_COLUMNS[report.BASELINE_BLOOM]):
+                changed[ours] = changed[theirs]
+        counts = report.figure_ratio(changed, tmp_path / f"{baseline}.png", "ds", "1/100", baseline)
+        assert counts == {"rows": 9, "points": 6, "to_zero": 2, "no_point": 1, "off_scale": 2, "not_built": 1}
+        # Every selected seed row is drawn in exactly one way or counted as not
+        # built (one of the two off-scale marks belongs to a row with a point).
+        assert counts["points"] + counts["no_point"] + (counts["off_scale"] - 1) + counts["not_built"] == counts["rows"]
+        assert (tmp_path / f"{baseline}.png").read_bytes().startswith(PNG_MAGIC)
+    caption = report._ratio_caption(counts)
+    for text in ("9 seed rows: 6 with a point ratio", "2 bars end in a caret at the lower edge",
+                 "1 of them from an open marker", "2 carets at the upper edge", "1 rows without a built filter"):
+        assert text in caption, text
+    # The bars and carets are in the picture: it differs from the picture of
+    # the same rows with ordinary intervals in their place.
+    ordinary = frame.copy()
+    ordinary.loc[ordinary["rho_minus"] == 0, "rho_minus"] = 0.75
+    ordinary.loc[ordinary["rho"].isna() & (ordinary["status"] == "ok"), "rho"] = 1.0
+    assert report.figure_ratio(ordinary, tmp_path / "ordinary.png", "ds", "1/100")["to_zero"] == 0
+    assert (tmp_path / "ordinary.png").read_bytes() != (tmp_path / "bloom.png").read_bytes()
+
+    # A sweep with no finite ratio at all is still drawn.
+    nothing = [make_row(rho=None, rho_plus=None, rho_minus=None, status="infeasible", seed_win=None,
+                        seed_lose=None, n=n, seed=seed) for n in (1000, 3000) for seed in (101, 102)]
+    counts = report.figure_ratio(frame_of(tmp_path, nothing), tmp_path / "nothing.png", "ds", "1/100")
+    assert counts == {"rows": 4, "points": 0, "to_zero": 0, "no_point": 0, "off_scale": 0, "not_built": 4}
+
+
+def test_baselines_without_a_marker_are_counted_in_the_pareto_figure(tmp_path):
+    rows = [
+        make_row(),
+        # The baseline built at the measured rate passes no test non-key.
+        make_row(seed=102, base_hat_fp_test=0, base_hat_fpr_test=0.0, base_hat_sha256="d" * 64),
+        # A cell without a false positive: no marker for the learned filter
+        # and no baseline at the measured rate; its target baseline has none.
+        make_row(seed=103, eps_hat=0.0, rho=None, test_fp_model=0, test_fp_backup=0,
+                 base_target_fp_test=0, base_target_fpr_test=0.0, base_target_sha256="e" * 64,
+                 base_hat_k=None, base_hat_m=None, base_hat_bits=None, base_hat_fp_test=None,
+                 base_hat_fp_random=None, base_hat_sha256=""),
+    ]
+    counts = report.figure_pareto(frame_of(tmp_path, rows), tmp_path / "p.png", "ds", 1000)
+    # Distinct filters: b and c (first row; b again in the second), d, e.
+    assert counts == {"cells": 3, "cells_without_marker": 1, "baselines": 4, "baselines_without_marker": 2}
+    caption = report._pareto_caption(counts, [101, 102, 103])
+    assert "3 cells, 1 without a marker" in caption and "4 built Bloom filters, 2 without a marker" in caption
+    assert caption.endswith("seeds: 101 102 103")
+    counts = report.figure_pareto(frame_of(tmp_path, [make_row()]), tmp_path / "q.png", "ds", 1000)
+    assert counts == {"cells": 1, "cells_without_marker": 0, "baselines": 2, "baselines_without_marker": 0}
+
+
 def test_close_labels_are_moved_apart_in_order():
     assert report._spread([], 1.0) == []
     assert report._spread([1.0, 5.0, 9.0], 2.0) == [1.0, 5.0, 9.0]
@@ -563,6 +728,96 @@ def test_the_roc_figure_is_drawn_from_the_threshold_tables(one_worker_run, built
         report.figure_roc({}, tmp_path / "empty.png")
     with pytest.raises(lbf.FormatError):
         report.read_roc(outputs["metrics.csv"])
+
+
+def test_a_report_is_built_for_one_experiment_and_checked_against_its_config(one_worker_run, built, tmp_path):
+    root, outputs = built
+    config = one_worker_run.config
+    name, cfg_hash = config["name"], run.config_hash(config)
+    runs = tmp_path / "runs"
+    shutil.copytree(one_worker_run.out / "runs", runs)
+
+    def build(tag, **selection):
+        return report.build(runs, tmp_path / f"r-{tag}", tmp_path / f"f-{tag}", **selection)
+
+    def command(tag, *selection):
+        return subprocess.run(
+            [sys.executable, "-m", "lbf.report", "--runs", str(runs), "--results", str(tmp_path / f"r-{tag}"),
+             "--figures", str(tmp_path / f"f-{tag}"), *selection], cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+
+    # One experiment in the tree: the selections change nothing.
+    whole = outputs["metrics.csv"].read_bytes()
+    for tag, selection in (("a", {"experiment": name}), ("b", {"config": config}),
+                           ("c", {"experiment": name, "config": config})):
+        assert build(tag, **selection)["metrics.csv"].read_bytes() == whole
+    assert len(report.expected_cell_keys(config, 600)) == report.expected_cells(config) == 18
+    with pytest.raises(report.AggregationError, match="no rows of experiment 'other'"):
+        build("d", experiment="other")
+    with pytest.raises(report.AggregationError, match="asks for 'other'"):
+        build("d", experiment="other", config=config)
+    assert not (tmp_path / "r-d").exists()
+
+    # A second experiment that wrote under the same dataset name: another
+    # config, another seed, the same model and key count.
+    source = runs / "syn" / "200" / "1" / "ngram_d8" / "rows.csv"
+    other = runs / "syn" / "200" / "2" / "ngram_d8"
+    other.mkdir(parents=True)
+    lines = source.read_text().splitlines(keepends=True)
+    assert all(line.startswith(f"{name},syn,standard,grouped,200,1,") for line in lines[1:])
+    (other / "rows.csv").write_text(lines[0] + "".join(
+        line.replace(f"{name},syn,standard,grouped,200,1,", "pilot,syn,standard,grouped,200,2,", 1)
+            .replace(cfg_hash, "4" * 64)
+        for line in lines[1:]
+    ))
+    assert len(report.collect(runs)) == 21
+    with pytest.raises(report.AggregationError, match="different configs"):
+        build("e")
+    done = command("e")
+    assert done.returncode == 2 and "different configs" in done.stderr and "pilot" in done.stderr
+    assert not (tmp_path / "r-e").exists() and not (tmp_path / "f-e").exists()
+    # Each experiment on its own.
+    assert build("f", experiment=name)["metrics.csv"].read_bytes() == whole
+    assert build("g", config=config)["metrics.csv"].read_bytes() == whole
+    pilot = report.read_rows(build("h", experiment="pilot")["metrics.csv"])
+    assert len(pilot) == 3 and set(pilot["experiment"]) == {"pilot"} and set(pilot["seed"]) == {2}
+    done = command("i", "--experiment", name)
+    assert done.returncode == 0 and (tmp_path / "r-i" / "metrics.csv").read_bytes() == whole
+    done = command("j", "--config", str(one_worker_run.config_path))
+    assert done.returncode == 0 and (tmp_path / "r-j" / "metrics.csv").read_bytes() == whole
+    done = command("k", "--config", str(one_worker_run.config_path), "--experiment", name)
+    assert done.returncode == 2 and "not allowed with" in done.stderr
+    done = command("k", "--config", str(tmp_path / "no-such-config.json"))
+    assert done.returncode == 2 and "FileNotFoundError" in done.stderr
+    shutil.rmtree(other.parent.parent / "2")
+
+    # With a config, the rows must be exactly its grid under its hash.
+    frame = report.read_rows(outputs["metrics.csv"])
+    report.check_against_config(frame, config)
+    original = source.read_text()
+    for tag, text, message in (
+        ("l", lines[0] + "".join(lines[1:-1]), "1 cells without a row"),
+        ("m", original.replace(cfg_hash, "4" * 64), "config_hash"),
+        ("n", original.replace(",1/10,", ",1/7,"), "1 cells without a row, 1 rows outside the grid"),
+    ):
+        source.write_text(text)
+        with pytest.raises(report.AggregationError, match=message):
+            build(tag, config=config)
+        assert not (tmp_path / f"r-{tag}").exists()
+    source.write_text(original)
+    # A config that differs from the one that was run, in any key.
+    edited = {**config, "label": "edited"}
+    with pytest.raises(report.AggregationError, match="config_hash"):
+        build("o", config=edited)
+    for column, value in (("dataset", "elsewhere"), ("variant", "other"), ("experiment", "renamed")):
+        changed = frame.copy()
+        changed[column] = value
+        with pytest.raises(report.AggregationError, match=column):
+            report.check_against_config(changed, config)
+    doubled = frame.copy()
+    doubled.loc[0, "n_keys_total"] = 601
+    with pytest.raises(report.AggregationError, match="key-population sizes"):
+        report.check_against_config(doubled, config)
 
 
 def test_build_refuses_mixed_rows_and_public_output_directories(one_worker_run, tmp_path):
@@ -597,6 +852,18 @@ def test_build_refuses_mixed_rows_and_public_output_directories(one_worker_run, 
     for flag in (False, True):
         with pytest.raises(report.AggregationError, match="result-code"):
             report.build(runs, tmp_path / "r3", tmp_path / "f3", allow_mixed_eval_env=flag)
+    rows.write_text(original)
+
+    # Rows made on another version of the dataset, or under another split type.
+    data_digest = next(iter(set(report.collect(runs)["data_sha256"])))
+    rows.write_text(original.replace(data_digest, "d" * 64))
+    for flag in (False, True):
+        with pytest.raises(report.AggregationError, match="different data digests"):
+            report.build(runs, tmp_path / "r3", tmp_path / "f3", allow_mixed_eval_env=flag)
+    rows.write_text(original.replace(",standard,grouped,", ",standard,item,"))
+    with pytest.raises(report.AggregationError, match="split types"):
+        report.build(runs, tmp_path / "r3", tmp_path / "f3")
+    assert not (tmp_path / "r3").exists()
     rows.write_text(original)
 
     # Superseded rows are not read; an empty tree is an error.

@@ -66,7 +66,16 @@ CLUSTER_MAX_TOP_SHARE = 0.25
 CLUSTER_MIN_GROUPS = 30
 
 #: Baseline self-check: binomial standard deviations and relative
-#: allowances by key count.
+#: allowances by key count. The allowances are meant for filters of about a
+#: thousand keys or more at rates of about 1e-4 or more. The double-hashing
+#: probe scheme of ``lbf.bloom`` realises more than the analytic rate in small
+#: filters, and the excess grows as the rate falls (a filter for a few
+#: thousand keys sized far below 1e-4 can exceed the small-n allowance, and
+#: so can any filter for a handful of keys). A self-check failure at a small
+#: key count with a measured rate far below the grid's targets should be
+#: examined with that in mind before anything else, and the smallest key
+#: count of a grid should not go below about 1,000 without re-deriving the
+#: allowance.
 SELFCHECK_SD = 4.0
 SELFCHECK_ALLOWANCE_LARGE = 0.06     # n >= SELFCHECK_LARGE_N
 SELFCHECK_ALLOWANCE_SMALL = 0.20     # n <  SELFCHECK_LARGE_N
@@ -114,9 +123,13 @@ CELL_METRICS = (
     "cond_lhs", "cond_rhs", "cond_holds",
     "seed_win", "seed_lose",
     "base_target_k", "base_target_m", "base_target_bits", "base_target_fpr_analytic",
-    "base_target_fp_test", "base_target_fp_random", "base_target_sha256",
+    "base_target_fp_test", "base_target_fpr_test", "base_target_test_cp_lo", "base_target_test_cp_hi",
+    "base_target_fp_random", "base_target_fpr_random",
+    "base_target_random_cp_lo", "base_target_random_cp_hi", "base_target_sha256",
     "base_hat_k", "base_hat_m", "base_hat_bits", "base_hat_fpr_analytic",
-    "base_hat_fp_test", "base_hat_fp_random", "base_hat_sha256",
+    "base_hat_fp_test", "base_hat_fpr_test", "base_hat_test_cp_lo", "base_hat_test_cp_hi",
+    "base_hat_fp_random", "base_hat_fpr_random",
+    "base_hat_random_cp_lo", "base_hat_random_cp_hi", "base_hat_sha256",
     "n_random", "selfcheck",
     "uninserted_n", "uninserted_present",
     "w_n", "w_present",
@@ -482,6 +495,18 @@ def select_threshold(
 
     Among the feasible candidates of :func:`candidate_table`, after discarding
     duplicate thresholds, tau* minimises T; ties go to the larger tau.
+
+    The realised rate of the selected threshold exceeds the target on
+    average, even when validation and test non-keys are drawn from one
+    distribution: the minimum of T over strongly correlated candidates
+    favours thresholds whose counted validation rate understates the model's
+    true rate. The excess is a few percent of the target at the smallest
+    reportable validation counts and shrinks as the expected number of
+    validation false positives grows. This is a property of the rule, which
+    is implemented as specified. Verdicts are unaffected, because the ratios
+    ``rho``, ``rho_plus`` and ``rho_minus`` are formed at the measured rate;
+    ``rho_target`` (T over the baseline sized at the target) is for the same
+    reason optimistic for the learned filter and is never used for a verdict.
 
     Raises:
         NoFeasibleThreshold: no candidate is feasible.
@@ -1207,15 +1232,18 @@ def _measure_baseline(
 ) -> BloomFilter:
     """Build a plain filter at ``S(n, fpr)`` with the same code and seed,
     query it with the test non-keys and the random strings, self-check it on
-    both query sets and record its ``<prefix>_*`` metrics."""
+    both query sets and record its ``<prefix>_*`` metrics: the size, the
+    analytic rate, and for each query set the false-positive count, the
+    measured rate and its Clopper-Pearson interval."""
     flt = bloom.build_filter(key_digests, n, fpr, seed)
     analytic = bloom.analytic_fpr(n, flt.m, flt.k)
     fp_test = int(np.count_nonzero(flt.contains(test_digests)))
     fp_random = int(np.count_nonzero(flt.contains(random_digests)))
-    for what, fp, n_queries in (
-        ("the test non-keys", fp_test, int(test_digests.shape[0])),
-        ("the random strings", fp_random, int(random_digests.shape[0])),
-    ):
+    measured = (
+        ("test", "the test non-keys", fp_test, int(test_digests.shape[0])),
+        ("random", "the random strings", fp_random, int(random_digests.shape[0])),
+    )
+    for _tag, what, fp, n_queries in measured:
         if not baseline_selfcheck(fp, n_queries, analytic, n):
             raise lbf.BaselineCheckError(
                 f"baseline sized S({n}, {fpr!r}) = (m={flt.m}, k={flt.k}) has "
@@ -1231,8 +1259,12 @@ def _measure_baseline(
     metrics[f"{prefix}_m"] = int(flt.m)
     metrics[f"{prefix}_bits"] = int(flt.file_bits)
     metrics[f"{prefix}_fpr_analytic"] = float(analytic)
-    metrics[f"{prefix}_fp_test"] = fp_test
-    metrics[f"{prefix}_fp_random"] = fp_random
+    for tag, _what, fp, n_queries in measured:
+        cp_lo, cp_hi = stats.clopper_pearson(fp, n_queries)
+        metrics[f"{prefix}_fp_{tag}"] = fp
+        metrics[f"{prefix}_fpr_{tag}"] = fp / n_queries
+        metrics[f"{prefix}_{tag}_cp_lo"] = cp_lo
+        metrics[f"{prefix}_{tag}_cp_hi"] = cp_hi
     metrics[f"{prefix}_sha256"] = hashlib.sha256(file_bytes).hexdigest()
     return flt
 

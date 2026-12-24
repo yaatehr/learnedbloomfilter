@@ -703,9 +703,6 @@ def test_the_harness_training_loop_drives_the_linear_models():
     cfg = train.TrainConfig(epochs=1, min_steps=1, max_steps=10, batch_keys=16, batch_nonkeys=16,
                             log_every=2)
     for model in (NGramLR(HOST, 8), CharCountLR(HOST)):
-        try:
-            log = train.train(model, model.featurize(keys), model.featurize(nonkeys), 5, 99, cfg)
-        except NotImplementedError:
-            pytest.skip("lbf.train.train is not implemented in this tree")
+        log = train.train(model, model.featurize(keys), model.featurize(nonkeys), 5, 99, cfg)
         assert log.steps == 5
         assert all(t.any() for t in model.tensors())

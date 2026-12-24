@@ -8,7 +8,12 @@ Rules:
 * every plotted point is a CSV row, and every figure is rebuilt from CSV
   files alone;
 * aggregation refuses to mix rows with different result-code hashes, and
-  combines rows with different ``eval_env`` only under an explicit flag.
+  combines rows with different ``eval_env`` only under an explicit flag;
+* the tables and figures pool rows by (dataset, variant) and never by
+  experiment, so rows of two configs, two stored versions of a dataset or
+  two split types under one (dataset, variant) are refused as well; a run
+  tree that holds several experiments on one dataset is reported one
+  experiment at a time (``--experiment`` or ``--config``).
 
 The verdict, family-selection and break-even rules themselves are in
 ``lbf.protocol`` (they are part of the result code); this module applies them
@@ -301,19 +306,121 @@ def env_pair_counts(df: "pd.DataFrame") -> "pd.DataFrame":
 def check_combinable(df: "pd.DataFrame", allow_mixed_eval_env: bool = False) -> None:
     """Refuse rows that must not be aggregated together.
 
+    The tables and figures form their cells from (dataset, variant, n,
+    target, ...) and take the seeds of a cell from whatever rows carry these
+    values, so rows that agree in them must come from one experiment on one
+    version of the data.
+
     Raises:
-        AggregationError: more than one ``code_hash``; or more than one
-            ``eval_env`` without ``allow_mixed_eval_env``.
+        AggregationError: more than one ``code_hash``; more than one
+            ``data_sha256`` under one dataset name; more than one
+            ``config_hash`` (two experiments, or two versions of one
+            experiment's config) or more than one ``split_type`` under one
+            (dataset, variant); or more than one ``eval_env`` without
+            ``allow_mixed_eval_env``. There is no flag for the first four:
+            select the rows of one experiment instead
+            (:func:`select_experiment`).
     """
     hashes = sorted(set(df["code_hash"]))
     if len(hashes) > 1:
         short = ", ".join(h[:12] for h in hashes)
         raise AggregationError(f"rows of {len(hashes)} different result-code hashes are not combined ({short})")
+    for dataset, part in df.groupby("dataset", sort=True):
+        digests = sorted(set(part["data_sha256"]))
+        if len(digests) > 1:
+            raise AggregationError(
+                f"dataset {dataset!r}: rows of {len(digests)} different data digests are not combined "
+                f"({', '.join(d[:12] for d in digests)})"
+            )
+    for (dataset, variant), part in df.groupby(["dataset", "variant"], sort=True):
+        configs = sorted(set(part["config_hash"]))
+        if len(configs) > 1:
+            experiments = ", ".join(sorted(set(part["experiment"])))
+            raise AggregationError(
+                f"dataset {dataset!r}, variant {variant!r}: rows of {len(configs)} different configs are not "
+                f"combined (experiments: {experiments}; config hashes: {', '.join(c[:12] for c in configs)}); "
+                "report one experiment at a time"
+            )
+        splits = sorted(set(part["split_type"]))
+        if len(splits) > 1:
+            raise AggregationError(
+                f"dataset {dataset!r}, variant {variant!r}: rows of {len(splits)} split types are not combined "
+                f"({', '.join(splits)})"
+            )
     environments = sorted(set(df["eval_env"]))
     if len(environments) > 1 and not allow_mixed_eval_env:
         raise AggregationError(
             f"rows of {len(environments)} evaluation environments ({', '.join(environments)}) are combined "
             "only under the explicit flag"
+        )
+
+
+def select_experiment(df: "pd.DataFrame", experiment: str) -> "pd.DataFrame":
+    """The rows of one experiment (the ``experiment`` column equals the
+    config name), in their order.
+
+    Raises:
+        AggregationError: no such row.
+    """
+    part = df[df["experiment"] == experiment]
+    if part.empty:
+        names = ", ".join(sorted(set(df["experiment"]))) or "none"
+        raise AggregationError(f"no row of experiment {experiment!r} (experiments present: {names})")
+    return part.reset_index(drop=True)
+
+
+def expected_cell_keys(config: Mapping[str, Any], n_keys_total: int) -> set[tuple[int, int, str, str, str]]:
+    """The grid cells of a config as ``(n, seed, model, precision, target)``
+    with the key count ``"all"`` resolved to ``n_keys_total``."""
+    from lbf import protocol, run
+
+    targets = [protocol.format_target(protocol.parse_target(text)) for text in config["targets"]]
+    keys = set()
+    for model_run in run.enumerate_model_runs(config):
+        n = int(n_keys_total) if model_run.n == "all" else int(model_run.n)
+        for precision in model_run.model.precisions:
+            for target in targets:
+                keys.add((n, int(model_run.seed), model_run.model.name, precision, target))
+    return keys
+
+
+def check_against_config(df: "pd.DataFrame", config: Mapping[str, Any]) -> None:
+    """Require that ``df`` is the complete row set of one config, and of
+    nothing else: every row carries the config's name, hash, dataset name and
+    variant, and the rows are exactly the config's grid cells
+    (:func:`expected_cell_keys`), each once.
+
+    Raises:
+        AggregationError: naming what differs.
+    """
+    from lbf import run
+
+    name, cfg_hash = config["name"], run.config_hash(config)
+    for column, wanted in (
+        ("experiment", name), ("config_hash", cfg_hash),
+        ("dataset", config["dataset"]["name"]), ("variant", config["variant"]),
+    ):
+        found = sorted(set(df[column]))
+        if found != [wanted]:
+            shown = ", ".join(value[:12] if column == "config_hash" else value for value in found) or "none"
+            raise AggregationError(
+                f"experiment {name!r}: the rows carry {column} {shown}, the config has "
+                f"{wanted[:12] if column == 'config_hash' else wanted}"
+            )
+    totals = sorted({int(v) for v in df["n_keys_total"]})
+    if len(totals) != 1:
+        raise AggregationError(f"experiment {name!r}: the rows name {len(totals)} key-population sizes ({totals})")
+    expected = expected_cell_keys(config, totals[0])
+    found_keys = [
+        (int(r.n), int(r.seed), r.model, r.precision, r.eps_target) for r in df.itertuples(index=False)
+    ]
+    missing, extra = expected - set(found_keys), set(found_keys) - expected
+    if missing or extra or len(found_keys) != len(expected):
+        example = sorted(missing)[:1] or sorted(extra)[:1]
+        raise AggregationError(
+            f"experiment {name!r}: {len(found_keys)} rows for {len(expected)} grid cells "
+            f"({len(missing)} cells without a row, {len(extra)} rows outside the grid"
+            + (f"; for example {example[0]}" if example else "") + ")"
         )
 
 
@@ -757,7 +864,9 @@ def _spread(positions: Sequence[float], gap: float) -> list[float]:
     return out
 
 
-def figure_pareto(df: "pd.DataFrame", path: Path, dataset: str, n: int, variant: str = VARIANT_STANDARD) -> None:
+def figure_pareto(
+    df: "pd.DataFrame", path: Path, dataset: str, n: int, variant: str = VARIANT_STANDARD,
+) -> dict[str, int]:
     """Total bits against held-out FPR for one (dataset, n): every model and
     precision, the Bloom filter as built, and the analytic reference lines
     with the fuse-class line marked idealised. Written as PNG (matplotlib
@@ -768,8 +877,14 @@ def figure_pareto(df: "pd.DataFrame", path: Path, dataset: str, n: int, variant:
     across the targets of the same model, precision and seed; a built
     baseline at its FPR measured on the test non-keys and its file bits.
     Rows without a built filter (status other than ok) have no marker and
-    are counted in the caption. The reference lines are functions of n and
-    the FPR alone.
+    are counted in the caption, and so are the built baselines without a
+    marker (no false positive on the test pool: the rate axis is
+    logarithmic). The reference lines are functions of n and the FPR alone.
+
+    Returns:
+        The counts stated in the caption: ``cells``,
+        ``cells_without_marker``, ``baselines`` (distinct built baseline
+        filters) and ``baselines_without_marker``.
 
     Raises:
         ValueError: no row for the (dataset, variant, n).
@@ -794,6 +909,7 @@ def figure_pareto(df: "pd.DataFrame", path: Path, dataset: str, n: int, variant:
         base_x: list[float] = []
         base_y: list[float] = []
         seen_baselines = set()
+        base_unmarked = 0
         for row in part.itertuples(index=False):
             for prefix in ("base_target", "base_hat"):
                 bits, fp, sha = getattr(row, f"{prefix}_bits"), getattr(row, f"{prefix}_fp_test"), getattr(row, f"{prefix}_sha256")
@@ -803,6 +919,8 @@ def figure_pareto(df: "pd.DataFrame", path: Path, dataset: str, n: int, variant:
                 if int(fp) > 0:
                     base_x.append(int(fp) / int(row.n_test))
                     base_y.append(int(bits))
+                else:
+                    base_unmarked += 1
         if base_x:
             axes.scatter(
                 base_x, base_y, marker="x", s=34, linewidths=1.3, color=_INK, zorder=3,
@@ -898,12 +1016,23 @@ def figure_pareto(df: "pd.DataFrame", path: Path, dataset: str, n: int, variant:
             + ("" if variant == VARIANT_STANDARD else f", variant {variant}"),
             x=0.01, ha="left", fontsize=10,
         )
-        axes.set_title(
-            f"{len(part)} cells, {not_plotted} without a marker (no filter built, or no false positive on the test "
-            f"pool); seeds: {' '.join(str(s) for s in sorted(set(int(s) for s in part['seed'])))}",
-            loc="left", fontsize=7.5, color=_INK_2,
-        )
+        counts = {
+            "cells": len(part), "cells_without_marker": int(not_plotted),
+            "baselines": len(seen_baselines), "baselines_without_marker": base_unmarked,
+        }
+        axes.set_title(_pareto_caption(counts, sorted(set(int(s) for s in part["seed"]))),
+                       loc="left", fontsize=7.5, color=_INK_2)
         _save(figure, Path(path))
+    return counts
+
+
+def _pareto_caption(counts: Mapping[str, int], seeds: Sequence[int]) -> str:
+    return (
+        f"{counts['cells']} cells, {counts['cells_without_marker']} without a marker (no filter built, or no "
+        f"false positive on the test pool); {counts['baselines']} built Bloom filters, "
+        f"{counts['baselines_without_marker']} without a marker\n(no false positive on the test pool); "
+        f"seeds: {' '.join(str(s) for s in seeds)}"
+    )
 
 
 def figure_ratio(
@@ -913,7 +1042,7 @@ def figure_ratio(
     target: str,
     baseline: str = BASELINE_BLOOM,
     variant: str = VARIANT_STANDARD,
-) -> None:
+) -> dict[str, int]:
     """Ratio to the named baseline against key count for one (dataset,
     target), with break-even brackets and unresolved cells marked.
 
@@ -925,6 +1054,27 @@ def figure_ratio(
     is the baseline. The shaded span is the break-even bracket
     of ``lbf.protocol.break_even``; a key count whose verdict is unresolved
     is marked with an open diamond on the line at 1.
+
+    The ratio axis is logarithmic, so three kinds of row cannot be drawn as
+    a point with a two-sided bar. None of them is dropped silently:
+
+    * optimistic ratio 0 (the lower end of the FPR interval is 0): the bar
+      runs to the lower edge of the panel and ends in a downward caret;
+    * no point ratio (no false positive on the test pool) but a finite
+      conservative ratio: an open marker at the conservative ratio with such
+      a bar below it;
+    * a conservative ratio or a point ratio that is infinite or undefined:
+      the bar runs to the upper edge and ends in an upward caret; with no
+      finite point the caret alone is drawn at the upper edge.
+
+    Seed rows without a built filter (status other than ok) have no mark.
+    The counts of all four kinds are stated under the panels.
+
+    Returns:
+        The counts stated in the figure: ``rows`` (selected seed rows),
+        ``points`` (rows with a point marker), ``to_zero`` (bars ending at
+        the lower edge), ``no_point`` (open markers), ``off_scale`` (bars or
+        carets at the upper edge) and ``not_built``.
 
     Raises:
         ValueError: unknown baseline, or no family row for the (dataset,
@@ -946,10 +1096,17 @@ def figure_ratio(
         columns = min(3, len(families))
         rows_n = math.ceil(len(families) / columns)
         figure, grid = plt.subplots(
-            rows_n, columns, figsize=(3.6 * columns + 0.8, 3.1 * rows_n + 1.3),
+            rows_n, columns, figsize=(max(3.6 * columns + 0.8, 8.4), 3.1 * rows_n + 1.7),
             sharex=True, sharey=True, squeeze=False, constrained_layout=True,
         )
         color = _PRECISION_COLORS[lbf.PRECISION_FLOAT32]
+        counts = dict.fromkeys(("rows", "points", "to_zero", "no_point", "off_scale", "not_built"), 0)
+        # Bars that leave the panel, drawn once the shared ratio axis has its
+        # limits: (axes, n, ratio the bar starts from or None).
+        to_lower: list[tuple[Any, int, float]] = []
+        to_upper: list[tuple[Any, int, float | None]] = []
+        open_x: list[int] = []
+        open_y: list[float] = []
         for axes, family in zip(grid.flat, families):
             sweep = sorted((cell for cell in cells if cell["family"] == family), key=lambda cell: cell["n"])
             ns = [cell["n"] for cell in sweep]
@@ -957,21 +1114,49 @@ def figure_ratio(
             for cell in sweep:
                 xs, ys, los, his = [], [], [], []
                 for row in cell["_rows"]:
-                    value = _number(getattr(row, point))
-                    if row.status != protocol.STATUS_OK or value is None or not math.isfinite(value):
+                    counts["rows"] += 1
+                    if row.status != protocol.STATUS_OK:
+                        counts["not_built"] += 1
                         continue
-                    xs.append(cell["n"])
-                    ys.append(value)
+                    value = _number(getattr(row, point))
                     low, high = _number(getattr(row, minus)), _number(getattr(row, plus))
-                    los.append(value - low if low is not None and low > 0 else 0.0)
-                    his.append(high - value if high is not None and math.isfinite(high) else 0.0)
-                if not xs:
-                    continue
-                axes.errorbar(
-                    xs, ys, yerr=[np.clip(los, 0, None), np.clip(his, 0, None)], fmt="o", color=color,
-                    markersize=4.5, markeredgecolor=_SURFACE, markeredgewidth=0.6, elinewidth=0.8,
-                    alpha=0.85, zorder=3,
-                )
+                    has_point = value is not None and math.isfinite(value) and value > 0
+                    high_finite = high is not None and math.isfinite(high) and high > 0
+                    if has_point:
+                        counts["points"] += 1
+                        xs.append(cell["n"])
+                        ys.append(value)
+                        los.append(value - low if low is not None and 0 < low <= value else 0.0)
+                        his.append(high - value if high_finite and high >= value else 0.0)
+                        if low is None or low <= 0:
+                            counts["to_zero"] += 1
+                            to_lower.append((axes, cell["n"], value))
+                        if not high_finite:
+                            counts["off_scale"] += 1
+                            to_upper.append((axes, cell["n"], value))
+                    elif high_finite:
+                        # No point ratio: the row is the interval from 0 to
+                        # its conservative ratio.
+                        counts["no_point"] += 1
+                        counts["to_zero"] += 1
+                        open_x.append(cell["n"])
+                        open_y.append(high)
+                        to_lower.append((axes, cell["n"], high))
+                    else:
+                        counts["off_scale"] += 1
+                        to_upper.append((axes, cell["n"], None))
+                if xs:
+                    axes.errorbar(
+                        xs, ys, yerr=[np.clip(los, 0, None), np.clip(his, 0, None)], fmt="o", color=color,
+                        markersize=4.5, markeredgecolor=_SURFACE, markeredgewidth=0.6, elinewidth=0.8,
+                        alpha=0.85, zorder=3,
+                    )
+                if open_x:
+                    axes.plot(
+                        open_x, open_y, linestyle="none", marker="o", markersize=4.5, markerfacecolor=_SURFACE,
+                        markeredgecolor=color, markeredgewidth=1.0, alpha=0.85, zorder=3,
+                    )
+                    open_x, open_y = [], []
                 if cell["rho_geo_mean"] is not None:
                     mean_x.append(cell["n"])
                     mean_y.append(cell["rho_geo_mean"])
@@ -997,12 +1182,22 @@ def figure_ratio(
             axes.set_yscale("log")
         for axes in grid.flat[len(families):]:
             axes.set_visible(False)
-        figure.supxlabel(
-            "number of keys n\n"
-            "marker: one seed, bar from its optimistic to its conservative ratio; thin line: geometric mean over "
-            "seeds;\nline at 1: the baseline; shaded span: break-even bracket; open diamond: unresolved key count",
-            color=_INK_2, fontsize=8,
-        )
+        # The panels share the ratio axis. Fix its limits, then draw the bars
+        # that leave the panel up to the edge, each ending in a caret.
+        lower, upper = grid.flat[0].get_ylim()
+        if not (math.isfinite(lower) and math.isfinite(upper) and 0 < lower < upper):
+            lower, upper = 0.5, 2.0
+        grid.flat[0].set_ylim(lower, upper)
+        edge = {"color": color, "linewidth": 0.8, "alpha": 0.85, "zorder": 3}
+        caret = {"linestyle": "none", "color": color, "markersize": 6, "alpha": 0.85, "zorder": 4, "clip_on": False}
+        for axes, x, start in to_lower:
+            axes.plot([x, x], [lower, min(max(start, lower), upper)], **edge)
+            axes.plot([x], [lower], marker=7, **caret)                       # caret down, tip on the edge
+        for axes, x, start in to_upper:
+            if start is not None:
+                axes.plot([x, x], [min(max(start, lower), upper), upper], **edge)
+            axes.plot([x], [upper], marker=6, **caret)                       # caret up, tip on the edge
+        figure.supxlabel(_ratio_caption(counts), color=_INK_2, fontsize=8)
         figure.supylabel("total bits / baseline bits", color=_INK_2, fontsize=9)
         figure.suptitle(
             f"Size ratio to the {BASELINE_NAMES[baseline]} at the measured FPR: {dataset}, target FPR {target}"
@@ -1010,6 +1205,22 @@ def figure_ratio(
             fontsize=10,
         )
         _save(figure, Path(path))
+    return counts
+
+
+def _ratio_caption(counts: Mapping[str, int]) -> str:
+    """Text under the panels of the ratio figure: how to read it, and how
+    many seed rows are drawn in each way (every row is accounted for)."""
+    return (
+        "number of keys n\n"
+        "marker: one seed, bar from its optimistic to its conservative ratio; thin line: geometric mean over "
+        "seeds;\nline at 1: the baseline; shaded span: break-even bracket; open diamond: unresolved key count\n"
+        f"{counts['rows']} seed rows: {counts['points']} with a point ratio; {counts['to_zero']} bars end in a "
+        f"caret at the lower edge (optimistic ratio 0),\n{counts['no_point']} of them from an open marker at the "
+        f"conservative ratio (no point ratio: no false positive on the test pool);\n{counts['off_scale']} carets "
+        f"at the upper edge (ratio or conservative ratio infinite or undefined); {counts['not_built']} rows "
+        "without a built filter (no mark)"
+    )
 
 
 #: Columns of a ``tau_table.<precision>.csv`` written by the runner. Rows with
@@ -1123,7 +1334,31 @@ def _target_tag(target: str) -> str:
     return target.replace("/", "-")
 
 
-def build(runs_dir: Path, results_dir: Path, figures_dir: Path, allow_mixed_eval_env: bool = False) -> dict[str, Path]:
+def _rows_files_of(files: Sequence[Path], experiment: str) -> list[Path]:
+    """The ``rows.csv`` files whose rows belong to ``experiment`` (a run
+    directory holds the rows of one experiment)."""
+    position = COLUMNS.index("experiment")
+    chosen = []
+    for path in files:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            next(reader, None)
+            names = {fields[position] for fields in reader if len(fields) == len(COLUMNS)}
+        if names == {experiment}:
+            chosen.append(path)
+        elif experiment in names:
+            raise lbf.FormatError(f"{path}: rows of more than one experiment ({', '.join(sorted(names))})")
+    return chosen
+
+
+def build(
+    runs_dir: Path,
+    results_dir: Path,
+    figures_dir: Path,
+    allow_mixed_eval_env: bool = False,
+    experiment: str | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Path]:
     """Regenerate every aggregate from the run directories: the combined
     metrics CSV, the per-configuration, family and break-even tables (both
     baselines) as CSV under ``results_dir``, and the figures under
@@ -1142,12 +1377,22 @@ def build(runs_dir: Path, results_dir: Path, figures_dir: Path, allow_mixed_eval
     the dataset's first seed. Names of a variant other than the standard one
     carry the variant after the dataset.
 
+    Args:
+        experiment: use only the rows of this experiment (config name). Needed
+            when the run directories hold more than one experiment under one
+            (dataset, variant).
+        config: a loaded config. Use only the rows of its experiment and
+            require them to be exactly its grid under its config hash
+            (:func:`check_against_config`).
+
     Returns:
         Output name -> path.
 
     Raises:
-        AggregationError: as :func:`check_combinable`; also when the run
-            directories hold no row.
+        AggregationError: as :func:`check_combinable` and
+            :func:`check_against_config`; when the run directories hold no
+            row (of the experiment); when ``experiment`` and ``config`` name
+            different experiments.
         lbf.PathPolicyError: an output directory violates the path policy of
             ``lbf.run.check_output_dir``.
     """
@@ -1156,10 +1401,22 @@ def build(runs_dir: Path, results_dir: Path, figures_dir: Path, allow_mixed_eval
     runs_dir, results_dir, figures_dir = Path(runs_dir), Path(results_dir), Path(figures_dir)
     run.check_output_dir(results_dir, what="results directory")
     run.check_output_dir(figures_dir, what="figures directory")
+    if config is not None:
+        if experiment is not None and experiment != config["name"]:
+            raise AggregationError(
+                f"the config is experiment {config['name']!r}, the selection asks for {experiment!r}"
+            )
+        experiment = config["name"]
     files = _rows_files(runs_dir)
     if not files:
         raise AggregationError(f"{runs_dir}: no rows.csv found")
+    if experiment is not None:
+        files = _rows_files_of(files, experiment)
+        if not files:
+            raise AggregationError(f"{runs_dir}: no rows of experiment {experiment!r}")
     df = read_rows(files)
+    if config is not None:
+        check_against_config(df, config)
     check_combinable(df, allow_mixed_eval_env)
 
     outputs: dict[str, Path] = {}
@@ -1219,9 +1476,13 @@ def build(runs_dir: Path, results_dir: Path, figures_dir: Path, allow_mixed_eval
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Command line: ``python -m lbf.report --runs DIR --results DIR
-    --figures DIR [--allow-mixed-eval-env]``. Prints one output path per
-    line. Exit status: 0; 2 for rows that must not be combined, a malformed
-    file or a path-policy error."""
+    --figures DIR [--experiment NAME | --config FILE]
+    [--allow-mixed-eval-env]``. ``--experiment`` reports the rows of one
+    experiment; ``--config`` does the same for the experiment of a config
+    file and requires the rows to be exactly that config's grid. Prints one
+    output path per line. Exit status: 0; 2 for rows that must not be
+    combined, a row set that is not the config's, a malformed file or a
+    path-policy error."""
     import argparse
     import sys
 
@@ -1230,10 +1491,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--figures", type=Path, required=True)
     parser.add_argument("--allow-mixed-eval-env", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--experiment", default=None)
+    selection.add_argument("--config", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
-        outputs = build(args.runs, args.results, args.figures, args.allow_mixed_eval_env)
-    except (AggregationError, lbf.FormatError, lbf.PathPolicyError) as error:
+        config = None
+        if args.config is not None:
+            from lbf import run
+
+            config = run.load_config(args.config)
+        outputs = build(
+            args.runs, args.results, args.figures, args.allow_mixed_eval_env,
+            experiment=args.experiment, config=config,
+        )
+    except (AggregationError, lbf.FormatError, lbf.PathPolicyError, FileNotFoundError) as error:
         print(f"lbf.report: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
     for name in sorted(outputs):

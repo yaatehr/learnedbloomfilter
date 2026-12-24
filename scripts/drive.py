@@ -20,7 +20,9 @@ Behaviour:
   and printed; it does not stop new model runs, whose rows carry the
   environment they were made in.
 * A config marked ``reporting`` is refused without ``--commit``. The driver
-  itself never calls git; a wrapper supplies the commit id.
+  itself never calls git; a wrapper supplies the commit id. A config that is
+  not marked ``reporting`` is refused if it names a reporting seed
+  (``lbf.run.check_startable``).
 * Each of ``--workers`` workers repeatedly claims the next unfinished model
   run in ``lbf.run.enumerate_model_runs`` order with
   ``lbf.run.acquire_lock``, launches ``python -m lbf.run train`` and then
@@ -28,6 +30,14 @@ Behaviour:
   and releases the lock. A finished run (``lbf.run.run_status`` complete) is
   skipped; a trained one resumes at the evaluation stage. The output of each
   stage process goes to ``$LBF_OUT/logs/``.
+* The digest of the config's dataset as it is now is taken once per
+  invocation (``lbf.run.current_data_digest``). A run directory made on
+  other data (a stored dataset replaced under the same name) counts as not
+  done: it is run again, and its rows are kept under ``runs/superseded/``.
+* Every stage process is tied to the driver (``--driver-pid``,
+  ``lbf.run.tie_to_parent``): if the driver is killed, its stage processes
+  end too, so a lock that has become reclaimable never has a writer behind
+  it.
 * Between model runs a worker honours the pause flag
   (``lbf.run.pause_requested``) and the time limit: after ``--max-minutes``
   (default 80) no new run is claimed; running ones finish.
@@ -42,10 +52,13 @@ Behaviour:
   complete run, and skips a run already rescored in the evaluation
   environment of this invocation.
 * ``--report``: when the invocation ends with every model run of the config
-  complete, the tables and figures are built from all rows under
-  ``$LBF_OUT/runs`` (``python -m lbf.report`` with ``$LBF_OUT/results`` and
-  ``$LBF_OUT/figures``), and the driver exits with the status of that
-  command. With model runs left over, nothing is built.
+  complete, the tables and figures of this experiment are built from its
+  rows under ``$LBF_OUT/runs`` (``python -m lbf.report --config PATH`` with
+  ``$LBF_OUT/results/<experiment>`` and ``$LBF_OUT/figures/<experiment>``),
+  and the driver exits with the status of that command. The report takes
+  the rows of this experiment only and requires them to be exactly the
+  config's grid; the driver also compares their number with the experiment
+  manifest. With model runs left over, nothing is built.
 
 Results do not depend on the number of workers.
 """
@@ -140,9 +153,11 @@ def stage_command(
     rescore: bool = False,
     canary_path: Path | None = None,
     probes_path: Path | None = None,
+    driver_pid: int | None = None,
 ) -> list[str]:
     """Argument vector of one stage process (``sys.executable -m lbf.run
-    <stage> ...``) for a ``lbf.run.ModelRun``."""
+    <stage> ...``) for a ``lbf.run.ModelRun``. With ``driver_pid`` the stage
+    ties itself to that process."""
     command = [
         sys.executable, "-m", "lbf.run", stage,
         "--config", str(config_path),
@@ -154,6 +169,8 @@ def stage_command(
         command += ["--plugin", module]
     if probes_path is not None:
         command += ["--probes", str(probes_path)]
+    if driver_pid is not None:
+        command += ["--driver-pid", str(driver_pid)]
     if stage == "eval":
         if rescore:
             command.append("--rescore")
@@ -191,6 +208,11 @@ class _Driver:
         self._pid_start = f"{os.getpid()}-{time.time_ns()}"
         self._totals: dict[int, int] = {}
         self.resolved = [self._resolve(model_run) for model_run in self.model_runs]
+        # The dataset as it is at the start of this invocation: one digest
+        # per run seed (one in all for a dataset that does not depend on the
+        # seed).
+        self._digests: dict[int | None, str] = {}
+        self.data_digests = [self._data_digest(model_run) for model_run in self.model_runs]
 
         self.mutex = threading.Lock()
         self.settled: set[int] = set()       # indices not to be claimed again in this invocation
@@ -215,6 +237,16 @@ class _Driver:
             )
         return self._totals[model_run.seed]
 
+    def _data_digest(self, model_run: Any) -> str:
+        from lbf import data
+
+        key = model_run.seed if data.dataset_is_seed_dependent(self.config["dataset"]) else None
+        if key not in self._digests:
+            self._digests[key] = self.run.current_data_digest(
+                self.config, model_run.seed, self.dirs, self.code_hash
+            )
+        return self._digests[key]
+
     def name(self, index: int) -> str:
         model_run = self.model_runs[index]
         return f"{model_run.dataset} n={self.resolved[index]} seed={model_run.seed} {model_run.model.name}"
@@ -223,7 +255,9 @@ class _Driver:
         return self.run.run_dir(self.dirs, self.model_runs[index], self.resolved[index])
 
     def status(self, index: int) -> str | None:
-        return self.run.run_status(self.directory(index), self.cfg_hash, self.code_hash)
+        return self.run.run_status(
+            self.directory(index), self.cfg_hash, self.code_hash, self.data_digests[index]
+        )
 
     def _rescored(self, index: int) -> bool:
         try:
@@ -287,6 +321,7 @@ class _Driver:
         command = stage_command(
             stage, self.config_path, model_run, self.commit, self.plugins,
             rescore=self.rescore, canary_path=self.canary_path, probes_path=self.probes_path,
+            driver_pid=os.getpid(),
         )
         log_dir = self.dirs.out / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -452,10 +487,7 @@ def drive(
         for module in plugins:
             models.load_plugin_module(module)
         config = run.load_config(config_path)
-        if config["reporting"] and not commit:
-            raise lbf.FormatError(
-                "a reporting config does not start without the commit id of the run checkout (--commit)"
-            )
+        run.check_startable(config, commit)
         dirs = run.resolve_dirs()
         if canary_path is not None:
             envcheck.load_canary(canary_path)
@@ -482,10 +514,14 @@ def drive(
             config_path, config, dirs, workers, max_minutes, commit, plugins, canary_path, rescore,
             probes, probes_path,
         )
-    except (lbf.FormatError, FileNotFoundError) as error:
+    except (lbf.FormatError, lbf.EnvironmentMismatch, FileNotFoundError) as error:
         print(f"drive: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         probes_path.unlink(missing_ok=True)
         return EXIT_CONFIG
+    except lbf.DataAssertionError as error:
+        print(f"drive: HALT: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        probes_path.unlink(missing_ok=True)
+        return EXIT_HALT
 
     received: list[int] = []
 
@@ -539,10 +575,19 @@ def drive(
     return exit_status
 
 
+def report_dirs(dirs: Any, config: Mapping[str, Any]) -> tuple[Path, Path]:
+    """Results and figures directories of the report the driver builds for
+    one experiment: ``$LBF_OUT/results/<experiment>`` and
+    ``$LBF_OUT/figures/<experiment>``."""
+    return dirs.out / "results" / config["name"], dirs.out / "figures" / config["name"]
+
+
 def build_report(config_path: Path) -> int:
-    """Build tables and figures from ``$LBF_OUT/runs`` if every model run of
-    the config is complete; returns the exit status of ``python -m
-    lbf.report`` (:data:`EXIT_OK` without building when runs are left)."""
+    """Build the tables and figures of the config's experiment from its rows
+    under ``$LBF_OUT/runs`` if every model run of the config is complete;
+    returns the exit status of ``python -m lbf.report --config`` (:data:`EXIT_OK`
+    without building when runs are left; :data:`EXIT_CONFIG` when the row
+    count of the built metrics table differs from the experiment manifest)."""
     from lbf import run
 
     config = run.load_config(config_path)
@@ -551,20 +596,35 @@ def build_report(config_path: Path) -> int:
         manifest = json.loads(run.experiment_manifest_path(dirs, config).read_text())
     except (OSError, ValueError):
         manifest = {}
-    if manifest.get("complete") is not True or manifest.get("config_hash") != run.config_hash(config):
+    if (
+        manifest.get("complete") is not True
+        or manifest.get("config_hash") != run.config_hash(config)
+        or manifest.get("code_hash") != run.result_code_hash()
+    ):
         _say("report: not built, model runs are left")
         return EXIT_OK
+    results, figures = report_dirs(dirs, config)
     command = [
         sys.executable, "-m", "lbf.report", "--runs", str(dirs.out / "runs"),
-        "--results", str(dirs.out / "results"), "--figures", str(dirs.out / "figures"),
+        "--results", str(results), "--figures", str(figures), "--config", str(Path(config_path).resolve()),
     ]
     done = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True)
     if done.returncode != EXIT_OK:
         sys.stderr.write(done.stderr)
         _say(f"report: failed with status {done.returncode}")
         return done.returncode
+    # The report has checked the rows against the config's grid; the count
+    # is compared with what this driver recorded for the experiment as well.
+    with open(results / "metrics.csv", "r", encoding="utf-8", newline="") as handle:
+        rows = sum(1 for _ in handle) - 1
+    if rows != manifest.get("expected_rows"):
+        _say(
+            f"report: the metrics table has {rows} rows, the experiment manifest expects "
+            f"{manifest.get('expected_rows')}"
+        )
+        return EXIT_CONFIG
     written = done.stdout.split()
-    _say(f"report: {len(written)} file(s) in {dirs.out / 'results'} and {dirs.out / 'figures'}")
+    _say(f"report: {len(written)} file(s) in {results} and {figures}")
     return EXIT_OK
 
 

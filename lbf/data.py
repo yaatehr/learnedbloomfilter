@@ -51,7 +51,7 @@ SEED_PURPOSES = (
 )
 
 #: Schema number written to ``meta.json`` of a dataset directory.
-DATASET_SCHEMA = 1
+DATASET_SCHEMA = 2
 
 
 def _rng(seed: int) -> np.random.Generator:
@@ -614,6 +614,82 @@ def _grouping_meta(icann_only: bool = False) -> dict[str, Any]:
     }
 
 
+def _grouping_record_problem(grouping: Any) -> str:
+    """Empty string if ``grouping`` is a valid ``meta["grouping"]`` record,
+    else what is wrong with it."""
+    if not isinstance(grouping, Mapping):
+        return "missing"
+    private = grouping.get("include_psl_private_domains")
+    snapshot = grouping.get("suffix_snapshot_sha256")
+    if not isinstance(private, bool):
+        return "'include_psl_private_domains' must be true or false"
+    if not isinstance(snapshot, str) or len(snapshot) != 64 or any(c not in "0123456789abcdef" for c in snapshot):
+        return "'suffix_snapshot_sha256' must be 64 lower-case hex digits"
+    return ""
+
+
+def recomputed_group_ids(dataset: "Dataset", list_name: str = "nonkeys") -> np.ndarray:
+    """Group ids of one list of a dataset, recomputed from its strings.
+
+    The registrable domain of every string of ``dataset.keys`` or
+    ``dataset.nonkeys`` is computed again with :func:`group_labels` (with the
+    private-suffix setting recorded in ``meta["grouping"]``) and looked up in
+    ``dataset.group_names``. The result must equal the stored id array: this
+    is what binds the stored group ids to the strings they label, so that
+    "no group id in two pools" means "no registrable domain in two pools".
+
+    Returns:
+        ``int64`` ids, equal to ``dataset.key_group`` / ``dataset.nonkey_group``.
+
+    Raises:
+        ValueError: the dataset has no group structure, or ``list_name`` is
+            not ``"keys"`` or ``"nonkeys"``.
+        lbf.EnvironmentMismatch: the dataset was grouped with another suffix
+            snapshot than the installed one.
+        lbf.DataAssertionError: no valid grouping record; group names that
+            are not distinct and ascending; a string whose registrable domain
+            is not among the group names; or a stored id that differs from
+            the recomputed one.
+    """
+    if dataset.group_names is None:
+        raise ValueError("the dataset has no group structure")
+    if list_name not in ("keys", "nonkeys"):
+        raise ValueError(f"list_name must be 'keys' or 'nonkeys', got {list_name!r}")
+    grouping = dataset.meta.get("grouping") if isinstance(dataset.meta, Mapping) else None
+    problem = _grouping_record_problem(grouping)
+    if problem:
+        raise lbf.DataAssertionError(f"dataset {dataset.name!r}: grouping record: {problem}")
+    installed = suffix_snapshot_sha256()
+    if grouping["suffix_snapshot_sha256"] != installed:
+        raise lbf.EnvironmentMismatch(
+            f"dataset {dataset.name!r} was grouped with suffix snapshot "
+            f"{grouping['suffix_snapshot_sha256'][:12]}..., the installed one is {installed[:12]}..."
+        )
+    names = dataset.group_names
+    if not _is_strictly_ascending(names):
+        raise lbf.DataAssertionError(f"dataset {dataset.name!r}: group names are not distinct and ascending")
+    table = dataset.keys if list_name == "keys" else dataset.nonkeys
+    stored = dataset.key_group if list_name == "keys" else dataset.nonkey_group
+    if stored is None or np.asarray(stored).shape != (len(table),):
+        raise lbf.DataAssertionError(f"dataset {dataset.name!r}: {list_name} need one group id per string")
+    position = {name: index for index, name in enumerate(names)}  # lookups only
+    labels = group_labels(table, icann_only=not grouping["include_psl_private_domains"])
+    recomputed = np.fromiter((position.get(label, -1) for label in labels), dtype=np.int64, count=len(labels))
+    unknown = int(np.count_nonzero(recomputed < 0))
+    if unknown:
+        raise lbf.DataAssertionError(
+            f"dataset {dataset.name!r}: the registrable domain of {unknown} of {len(table)} {list_name} "
+            "is not among the group names"
+        )
+    differing = int(np.count_nonzero(recomputed != np.asarray(stored)))
+    if differing:
+        raise lbf.DataAssertionError(
+            f"dataset {dataset.name!r}: {differing} of {len(table)} {list_name} carry a group id that is "
+            "not the registrable domain of the string"
+        )
+    return recomputed
+
+
 def group_labels(strings: Sequence[bytes], *, icann_only: bool = False) -> list[bytes]:
     """Group label (registrable domain) of each canonical string.
 
@@ -715,8 +791,11 @@ class Dataset:
             counts logged while building (entries read, duplicates removed,
             overlap removed, non-ASCII strings, entries with bytes outside the
             kind's alphabet), grouping parameters and
-            :func:`suffix_snapshot_sha256`, and the list digests
-            (``StrTable.digest``) under ``meta["digests"]``.
+            :func:`suffix_snapshot_sha256`, and under ``meta["digests"]`` the
+            list digests (``StrTable.digest``) and, for a dataset with group
+            structure, the digests of the group-name table, of the two
+            group-id arrays and of the grouping parameters (so the grouping
+            is part of the dataset's identity).
     """
 
     name: str
@@ -750,12 +829,41 @@ def _list_counts(table: StrTable, kind: str, read: int, duplicates: int, overlap
     }
 
 
-def _standard_meta(dataset: Dataset) -> dict[str, Any]:
-    """The fields of ``meta`` that are functions of the lists themselves,
-    recomputed from the actual arrays."""
+def _index_digest(ids: np.ndarray) -> str:
+    """SHA-256 of an index array as little-endian int64 bytes."""
+    return hashlib.sha256(np.ascontiguousarray(ids, dtype="<i8").tobytes()).hexdigest()
+
+
+def _grouping_digest(grouping: Any) -> str:
+    """SHA-256 of the grouping parameters (tldextract version, private
+    suffixes or not, suffix snapshot hash) as sorted compact JSON."""
+    text = json.dumps(grouping, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _group_digests(dataset: Dataset, grouping: Any) -> dict[str, str]:
+    """Digests that bind the grouping of a dataset with group structure:
+    group names, both id arrays and the grouping parameters."""
+    if dataset.group_names is None:
+        return {}
+    if dataset.key_group is None:
+        raise ValueError("a dataset with group names needs key_group")
+    return {
+        "groups": dataset.group_names.digest(),
+        "key_group": _index_digest(dataset.key_group),
+        "nonkey_group": _index_digest(dataset.nonkey_group),
+        "grouping": _grouping_digest(grouping),
+    }
+
+
+def _standard_meta(dataset: Dataset, grouping: Any = None) -> dict[str, Any]:
+    """The fields of ``meta`` that are functions of the lists and of the
+    grouping, recomputed from the actual arrays. ``grouping`` is the
+    ``meta["grouping"]`` record the dataset is stored with."""
     digests = {"keys": dataset.keys.digest(), "nonkeys": dataset.nonkeys.digest()}
     for extra_name in sorted(dataset.extras):
         digests[f"extra_{extra_name}"] = dataset.extras[extra_name].digest()
+    digests.update(_group_digests(dataset, grouping))
     return {
         "schema": DATASET_SCHEMA,
         "name": dataset.name,
@@ -770,7 +878,7 @@ def _standard_meta(dataset: Dataset) -> dict[str, Any]:
 
 def _with_meta(dataset: Dataset, extra_meta: Mapping[str, Any]) -> Dataset:
     meta = dict(extra_meta)
-    meta.update(_standard_meta(dataset))
+    meta.update(_standard_meta(dataset, meta.get("grouping")))
     return Dataset(
         name=dataset.name,
         kind=dataset.kind,
@@ -890,11 +998,14 @@ def save_dataset(dataset: Dataset, directory: Path) -> None:
     ``meta.json`` is written last, so a directory without it is incomplete.
     The fields of ``meta`` that describe the lists (``schema``, ``name``,
     ``kind``, the counts ``n_*``, ``extras`` and ``digests``) are recomputed
-    from the arrays being written.
+    from the arrays being written. For a dataset with group structure the
+    digests cover the group names, both group-id arrays and the
+    ``meta["grouping"]`` record, which must be present.
 
     Raises:
         FileExistsError: the directory exists and is not empty.
-        ValueError: the dataset violates its own shape invariants.
+        ValueError: the dataset violates its own shape invariants, or has
+            group structure but no valid ``meta["grouping"]`` record.
     """
     directory = Path(directory)
     if directory.exists():
@@ -904,6 +1015,9 @@ def save_dataset(dataset: Dataset, directory: Path) -> None:
     if grouped:
         if dataset.key_group is None or dataset.key_group.shape != (len(dataset.keys),):
             raise ValueError("key_group must have one id per key")
+        problem = _grouping_record_problem(dataset.meta.get("grouping"))
+        if problem:
+            raise ValueError(f"a dataset with group structure needs meta['grouping']: {problem}")
     if dataset.nonkey_group.shape != (len(dataset.nonkeys),):
         raise ValueError("nonkey_group must have one id per non-key")
     for extra_name in dataset.extras:
@@ -918,17 +1032,23 @@ def save_dataset(dataset: Dataset, directory: Path) -> None:
     for extra_name in sorted(dataset.extras):
         dataset.extras[extra_name].save(directory / f"extra_{extra_name}")
     meta = dict(dataset.meta)
-    meta.update(_standard_meta(dataset))
+    meta.update(_standard_meta(dataset, meta.get("grouping")))
     _write_bytes_atomic(directory / "meta.json", _json_bytes(meta))
 
 
 def load_dataset(directory: Path, mmap: bool = True) -> Dataset:
     """Read a dataset directory written by :func:`save_dataset` and verify the
-    list digests recorded in its ``meta.json``.
+    digests recorded in its ``meta.json``: of every string list and, for a
+    dataset with group structure, of the group names, of both group-id arrays
+    and of the grouping record. The suffix snapshot the groups were computed
+    with must be the installed one.
 
     Raises:
         FileNotFoundError: the directory or a file is missing.
-        lbf.FormatError: inconsistent files or a digest mismatch.
+        lbf.FormatError: inconsistent files, a digest mismatch, or a dataset
+            with group structure whose grouping record is missing or invalid.
+        lbf.EnvironmentMismatch: the dataset was grouped with another suffix
+            snapshot than :func:`suffix_snapshot_sha256` of this environment.
     """
     directory = Path(directory)
     meta_path = directory / "meta.json"
@@ -976,9 +1096,32 @@ def load_dataset(directory: Path, mmap: bool = True) -> Dataset:
                 raise lbf.FormatError(f"{directory}: {label} has {ids.shape[0]} ids for {len(table)} strings")
             if ids.shape[0] and (int(ids.min()) < 0 or int(ids.max()) >= n_groups):
                 raise lbf.FormatError(f"{directory}: {label} holds an id outside the group names")
+        grouping = meta.get("grouping")
+        problem = _grouping_record_problem(grouping)
+        if problem:
+            raise lbf.FormatError(f"{directory}: grouping record in meta.json: {problem}")
+        recorded = {
+            "groups": group_names.digest(),
+            "key_group": _index_digest(key_group),
+            "nonkey_group": _index_digest(nonkey_group),
+            "grouping": _grouping_digest(grouping),
+        }
+        for label, value in recorded.items():
+            if meta["digests"].get(label) != value:
+                raise lbf.FormatError(f"{directory}: digest of {label} differs from meta.json")
+        installed = suffix_snapshot_sha256()
+        if grouping["suffix_snapshot_sha256"] != installed:
+            raise lbf.EnvironmentMismatch(
+                f"{directory}: grouped with suffix snapshot {grouping['suffix_snapshot_sha256'][:12]}..., "
+                f"the installed tldextract bundles {installed[:12]}...; rebuild the dataset or "
+                "install the tldextract version it was built with"
+            )
     else:
         if meta["n_groups"] != 0:
             raise lbf.FormatError(f"{directory}: meta.json lists groups but the group files are missing")
+        for label in ("groups", "key_group", "nonkey_group", "grouping"):
+            if label in meta["digests"]:
+                raise lbf.FormatError(f"{directory}: meta.json has a digest of {label} but the group files are missing")
         group_names, key_group = None, None
         nonkey_group = np.arange(len(nonkeys), dtype=np.int64)
     return Dataset(
@@ -1494,9 +1637,13 @@ class Split:
         stats: JSON-serialisable record: ``n_train``, ``n_val``,
             ``n_test``, ``groups_train``, ``groups_val``, ``groups_test``,
             ``val_top_group_share``, ``test_top_group_share`` (largest group's
-            share of the pool's items), and ``groups_disjoint`` (``True`` after
-            the pairwise group-disjointness assertion passed; ``None`` for an
-            item split).
+            share of the pool's items), ``groups_disjoint`` (``True`` after
+            the pairwise group-disjointness assertion on the stored ids
+            passed; ``None`` for an item split) and ``labels_disjoint``
+            (``True`` after the stored ids were found equal to the ids
+            recomputed from the strings and the pools were found pairwise
+            disjoint by recomputed registrable domain; ``None`` for an item
+            split).
     """
 
     seed: int
@@ -1645,8 +1792,11 @@ def make_split(dataset: Dataset, run_seed: int, split_type: str = SPLIT_GROUPED)
 
     ``"grouped"`` deals ``dataset.nonkey_group``; ``"item"`` deals
     ``arange(len(nonkeys))``. A dataset without group structure accepts only
-    ``"item"``. For a grouped split the group-id sets of the three pools are
-    asserted pairwise disjoint and the result is recorded in ``stats``.
+    ``"item"``. For a grouped split the group ids of the non-keys are first
+    recomputed from the strings (:func:`recomputed_group_ids`) and must equal
+    the stored ones; the three pools are then asserted pairwise disjoint both
+    by stored group id and by recomputed registrable domain, and the results
+    are recorded in ``stats`` (``groups_disjoint``, ``labels_disjoint``).
 
     The group counts and largest-group shares in ``stats`` are computed from
     ``dataset.nonkey_group`` for both split types (for a dataset without group
@@ -1655,7 +1805,9 @@ def make_split(dataset: Dataset, run_seed: int, split_type: str = SPLIT_GROUPED)
     Raises:
         ValueError: unknown split type, or ``"grouped"`` for an ungrouped
             dataset.
-        lbf.DataAssertionError: as :func:`deal_groups`.
+        lbf.DataAssertionError: as :func:`deal_groups` and, for a grouped
+            split, as :func:`recomputed_group_ids`.
+        lbf.EnvironmentMismatch: as :func:`recomputed_group_ids`.
     """
     if split_type not in SPLIT_TYPES:
         raise ValueError(f"unknown split type {split_type!r}; expected one of {SPLIT_TYPES}")
@@ -1666,15 +1818,21 @@ def make_split(dataset: Dataset, run_seed: int, split_type: str = SPLIT_GROUPED)
     n_nonkeys = len(dataset.nonkeys)
     if nonkey_group.shape != (n_nonkeys,):
         raise lbf.DataAssertionError("nonkey_group must have one id per non-key")
+    recomputed = recomputed_group_ids(dataset, "nonkeys") if split_type == SPLIT_GROUPED else None
     dealt = nonkey_group if split_type == SPLIT_GROUPED else np.arange(n_nonkeys, dtype=np.int64)
     pools = deal_groups(dealt, derive_seed(run_seed, "split"))
 
     pool_groups = [nonkey_group[index] for index in pools]
     groups_disjoint: bool | None = None
+    labels_disjoint: bool | None = None
     if split_type == SPLIT_GROUPED:
         if _pools_share_a_value([np.unique(ids) for ids in pool_groups]):
             raise lbf.DataAssertionError("a group id is in two non-key pools")
         groups_disjoint = True
+        # The same statement on the domains recomputed from the strings.
+        if _pools_share_a_value([np.unique(recomputed[index]) for index in pools]):
+            raise lbf.DataAssertionError("a registrable domain is in two non-key pools")
+        labels_disjoint = True
     stats: dict[str, Any] = {}
     for name, index in zip(_POOL_NAMES, pools):
         stats[f"n_{name}"] = int(index.shape[0])
@@ -1684,6 +1842,7 @@ def make_split(dataset: Dataset, run_seed: int, split_type: str = SPLIT_GROUPED)
     stats["val_top_group_share"] = shares["val"]
     stats["test_top_group_share"] = shares["test"]
     stats["groups_disjoint"] = groups_disjoint
+    stats["labels_disjoint"] = labels_disjoint
     return Split(
         seed=run_seed,
         split_type=split_type,
@@ -1698,7 +1857,7 @@ def make_split(dataset: Dataset, run_seed: int, split_type: str = SPLIT_GROUPED)
 _SPLIT_ARRAYS = ("train_idx", "val_idx", "test_idx", "key_perm")
 _SPLIT_STATS = (
     "n_train", "n_val", "n_test", "groups_train", "groups_val", "groups_test",
-    "val_top_group_share", "test_top_group_share", "groups_disjoint",
+    "val_top_group_share", "test_top_group_share", "groups_disjoint", "labels_disjoint",
 )
 
 
@@ -1843,7 +2002,10 @@ def check_cell(dataset: Dataset, split: Split, n: int) -> None:
     Checked on the actual strings and ids, not on metadata:
     ``len(set(K_n)) == n``; ``n <= |K|``; K_n disjoint from each of the three
     non-key pools; the pools pairwise disjoint by item (index and string); for
-    a grouped split, pairwise disjoint by group id.
+    a grouped split, pairwise disjoint by group id, and the split must
+    record that its group ids were recomputed from the strings when it was
+    built (``stats["labels_disjoint"]``, see :func:`make_split`); the stored
+    id arrays themselves are bound to the dataset by its digests.
 
     Raises:
         lbf.DataAssertionError: naming the first violated assertion.
@@ -1899,6 +2061,10 @@ def check_cell(dataset: Dataset, split: Split, n: int) -> None:
             raise lbf.DataAssertionError("nonkey_group must have one id per non-key")
         if _pools_share_a_value([np.unique(nonkey_group[index]) for _, index in pools]):
             raise lbf.DataAssertionError("non-key pools are not pairwise disjoint by group id")
+        if split.stats.get("labels_disjoint") is not True:
+            raise lbf.DataAssertionError(
+                "the grouped split does not record that its group ids were recomputed from the strings"
+            )
     elif split.split_type != SPLIT_ITEM:
         raise lbf.DataAssertionError(f"unknown split type {split.split_type!r}")
 
@@ -1924,6 +2090,10 @@ def split_keys_by_domain(
     Dealing therefore ends with at least ``n_new`` keys whenever small groups
     remain; the result is accepted if it holds at least
     ``n_new * (1 - tolerance)``.
+
+    ``key_group`` should be the ids returned by
+    ``recomputed_group_ids(dataset, "keys")``, which are checked against the
+    strings, not the stored array taken on trust.
 
     Returns:
         ``(new_idx, train_idx)``: ``int64`` index arrays into the key list,

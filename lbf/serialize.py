@@ -329,7 +329,9 @@ def quantize(w: np.ndarray) -> tuple[np.float32, np.ndarray]:
 
     Raises:
         ValueError: ``w`` is not float32, is empty or contains a non-finite
-            value.
+            value, or its largest magnitude is so close to the float32
+            maximum that ``float32(127) * scale`` is not finite (the
+            dequantised tensor would not be).
 
     A tensor whose scale underflows to zero in float32 (``max|w|`` below
     about 9e-44) is treated as all-zero: scale 0 and zeros. So a zero scale
@@ -347,11 +349,22 @@ def quantize(w: np.ndarray) -> tuple[np.float32, np.ndarray]:
     scale = np.float32(largest / np.float32(Q_MAX))
     if scale == 0:
         return np.float32(0.0), np.zeros(w.shape, dtype=np.int8)
+    if not _scale_in_range(scale):
+        raise ValueError(
+            f"max|w| = {largest!r} is too large to quantise: 127 x scale overflows float32"
+        )
     ratio = w / scale
     if ratio.dtype != np.float32:   # the division is specified in float32
         raise AssertionError(f"quantiser division ran in {ratio.dtype}")
     q = np.clip(np.rint(ratio), -Q_MAX, Q_MAX).astype(np.int8)
     return scale, q
+
+
+def _scale_in_range(scale: np.float32) -> bool:
+    """True iff ``float32(127) * scale`` is finite, i.e. every dequantised
+    value of a tensor with this scale is a finite float32."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        return bool(np.isfinite(np.float32(Q_MAX) * np.float32(scale)))
 
 
 def dequantize(scale: np.float32, q: np.ndarray) -> np.ndarray:
@@ -485,6 +498,10 @@ def _parse_model(data: bytes) -> tuple[ModelHeader, list[StoredTensor]]:
         offset += count
         if not (np.isfinite(scale) and scale >= 0):
             raise FormatError(f"tensor {name} has an invalid scale {scale!r}")
+        if not _scale_in_range(scale):
+            raise FormatError(
+                f"tensor {name} has scale {scale!r}: 127 x scale is not a finite float32"
+            )
         if (values == -128).any():
             raise FormatError(f"tensor {name} holds -128, outside the range of the quantiser")
         if scale == 0 and values.any():
@@ -505,8 +522,9 @@ def read_model_raw(path: Path) -> tuple[ModelHeader, list[StoredTensor]]:
             different from ``expected_file_bytes(header)`` (a file whose length
             disagrees with its header is rejected). Also a file that
             :func:`write_model` cannot have produced: a non-finite value or
-            scale, a negative scale, the int8 value -128, or a zero scale
-            with a non-zero value.
+            scale, a negative scale, a scale so large that ``127 x scale``
+            overflows float32 (the dequantised weights would not be finite),
+            the int8 value -128, or a zero scale with a non-zero value.
     """
     return _parse_model(Path(path).read_bytes())
 

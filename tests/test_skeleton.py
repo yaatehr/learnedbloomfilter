@@ -7,6 +7,9 @@ depends on (the thread settings). They use no data.
 import importlib
 import os
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -150,3 +153,130 @@ def test_smoke_config_is_valid_json_with_the_schema_keys():
     assert config["reporting"] is False
     names = [m["name"] for m in config["models"]]
     assert len(set(names)) == len(names)
+
+
+# ---------------------------------------------------------------------------
+# What may be skipped
+# ---------------------------------------------------------------------------
+
+PLANTED_TESTS = '''
+import pytest
+
+def test_passes():
+    pass
+
+def test_unexpected_skip():
+    pytest.skip("lbf.something is not implemented yet")
+
+def test_guarded_skip():
+    try:
+        raise NotImplementedError
+    except NotImplementedError:
+        pytest.skip("lbf.train.train is not implemented in this tree")
+
+def test_allowed_process_times():
+    pytest.skip("this system does not report process start times")
+
+def test_allowed_chunk_invariance():
+    pytest.skip("self-probe 2 (lbf.envcheck.probe_chunk_invariance) reports no chunk invariance "
+                "in this environment: bit-identity is not asserted, only the tolerances")
+
+@pytest.mark.skip(reason="later")
+def test_marked_skip():
+    pass
+
+@pytest.mark.skipif(True, reason="not on this host")
+def test_marked_skipif():
+    pass
+
+@pytest.mark.xfail(reason="known")
+def test_expected_failure():
+    assert False
+
+def test_missing_dependency():
+    pytest.importorskip("a_module_that_does_not_exist_anywhere")
+
+def test_not_implemented():
+    raise NotImplementedError
+
+def test_reason_that_only_contains_an_allowed_one():
+    pytest.skip("not really: this system does not report process start times")
+'''
+
+
+def _run_planted(tmp_path: Path, files: dict[str, str]) -> subprocess.CompletedProcess:
+    """pytest on planted test files in a directory of their own, with this
+    suite's conftest loaded as a plugin."""
+    repo = Path(__file__).resolve().parent.parent
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(repo / "tests"), str(repo)])
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "conftest", "-rA",
+         "--rootdir", str(tmp_path), *sorted(files)],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+
+
+def _outcomes(output: str) -> dict[str, str]:
+    found = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("PASSED", "FAILED", "SKIPPED", "XFAIL", "XPASS", "ERROR") and "::" in parts[1]:
+            found[parts[1].split("::", 1)[1]] = parts[0]
+    return found
+
+
+def test_a_skip_for_any_other_than_the_documented_reasons_fails_the_run(tmp_path):
+    import conftest
+
+    assert len(conftest.ALLOWED_SKIP_REASONS) == 2
+    done = _run_planted(tmp_path, {"test_planted.py": PLANTED_TESTS})
+    output = done.stdout + done.stderr
+    assert done.returncode == 1, output
+    # A skip mark stops a test in its setup phase, where a failure is
+    # reported as an error.
+    assert "6 failed, 1 passed, 2 skipped, 2 errors" in output, output
+    outcomes = {name: outcome for name, outcome in _outcomes(output).items() if outcome != "SKIPPED"}
+    assert outcomes == {
+        "test_passes": "PASSED",
+        "test_unexpected_skip": "FAILED", "test_guarded_skip": "FAILED", "test_marked_skip": "ERROR",
+        "test_marked_skipif": "ERROR", "test_expected_failure": "FAILED", "test_missing_dependency": "FAILED",
+        "test_not_implemented": "FAILED", "test_reason_that_only_contains_an_allowed_one": "FAILED",
+    }, output
+    assert "unexpected skip: 'lbf.train.train is not implemented in this tree'" in output
+    assert "expected failures are not accepted" in output
+
+    # Only the allowed skips: the run passes and reports them as skipped.
+    allowed = "import pytest\n" + "".join(
+        f"def test_allowed_{index}():\n    pytest.skip({reason + ' (details)'!r})\n"
+        for index, reason in enumerate(conftest.ALLOWED_SKIP_REASONS)
+    )
+    other = tmp_path / "allowed"
+    other.mkdir()
+    done = _run_planted(other, {"test_allowed.py": allowed})
+    assert done.returncode == 0 and "2 skipped" in done.stdout and "failed" not in done.stdout, done.stdout
+
+    # A module skipped at collection runs nothing and fails the run too.
+    module = tmp_path / "module"
+    module.mkdir()
+    done = _run_planted(module, {
+        "test_module.py": "import pytest\npytest.skip('whole module', allow_module_level=True)\n\ndef test_x():\n    pass\n",
+        "test_other.py": "def test_y():\n    pass\n",
+    })
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "UNEXPECTED SKIP at collection" in done.stdout and "whole module" in done.stdout
+
+
+def test_no_test_guards_against_code_that_is_not_there():
+    # The suite was written against stubs at first; a guard left from then
+    # would let a missing function pass as a skip.
+    tests = Path(__file__).resolve().parent
+    for path in sorted(tests.glob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
+        text = path.read_text()
+        assert "except NotImplementedError" not in text, path.name
+        assert "importorskip" not in text and "mark.skip" not in text and "mark.xfail" not in text, path.name

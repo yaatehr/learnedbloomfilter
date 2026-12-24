@@ -593,3 +593,42 @@ def test_random_query_digests_follow_the_definition():
     assert bloom.random_query_digests(0, 99, SEED).shape == (0, 2)
     with pytest.raises(ValueError):
         bloom.random_query_digests(-1, 99, SEED)
+
+
+def test_small_filters_at_low_rates_pass_more_than_the_analytic_rate():
+    # Double hashing gives each key an arithmetic progression of probe
+    # positions. Two strings whose progressions coincide always collide, which
+    # the analytic rate (independent positions) does not count; the excess
+    # matters when the filter is small and the rate is low. This is what the
+    # wider self-check allowance for small key counts is for, and why the
+    # smallest key count of a sweep is not lowered without re-deriving that
+    # allowance. The numbers below are of the hash scheme, measured on random
+    # strings; no data is involved.
+    queries = bloom.random_query_digests(1_000_000, 77, SEED)
+
+    def pooled_ratio(n, eps, seeds):
+        passed, analytic = 0, None
+        for seed in seeds:
+            digests = bloom.hash_digests(make_keys(n, b"small-%d" % seed), SEED)
+            flt = bloom.build_filter(digests, n, eps, SEED)
+            analytic = bloom.analytic_fpr(n, flt.m, flt.k)
+            passed += int(flt.contains(queries).sum())
+        expected = analytic * len(seeds) * queries.shape[0]
+        return passed / expected, 1.0 / math.sqrt(expected)
+
+    # 1,000 keys at 0.05%: the realised rate is several percent above the
+    # analytic one (about 40 filters x 10^6 queries: binomial sd about 0.7%).
+    ratio, sd = pooled_ratio(1_000, 0.0005, range(40))
+    assert sd < 0.008
+    assert 1.0 + 3 * sd < ratio < 1.09, ratio
+    # 20,000 keys at 1%: no excess beyond noise.
+    ratio, sd = pooled_ratio(20_000, 0.01, range(4))
+    assert sd < 0.006 and abs(ratio - 1.0) < 4 * sd, ratio
+    # A filter of a few bits is far from its analytic rate.
+    m, k = bloom.size_filter(1, 0.01)
+    assert (m, k) == (10, 5)
+    passed = 0
+    for seed in range(20):
+        flt = bloom.build_filter(bloom.hash_digests(make_keys(1, b"one-%d" % seed), SEED), 1, 0.01, SEED)
+        passed += int(flt.contains(queries).sum())
+    assert passed / (20 * queries.shape[0]) > 2 * bloom.analytic_fpr(1, m, k)

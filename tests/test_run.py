@@ -98,8 +98,41 @@ def test_the_synthetic_config_and_the_public_configs_are_valid():
     run.validate_config(copy.deepcopy(SYNTHETIC_CONFIG))
     smoke = run.load_config(REPO_ROOT / "configs" / "smoke.json")
     assert smoke["reporting"] is False
+    # The smoke run is not a reporting run: it uses a development seed and
+    # touches no cell of a reporting grid.
+    assert smoke["seeds"] == [1000] and not set(smoke["seeds"]) & set(run.REPORTING_SEEDS)
+    run.check_startable(smoke, None)
     canary = envcheck.load_canary(REPO_ROOT / "configs" / "canary.json")
     assert set(canary) >= {"schema", "train_env", "eval_env"}
+
+
+def test_reporting_seeds_are_run_only_by_reporting_configs(tmp_path, one_worker_run, in_process_driver, probes_file):
+    assert run.REPORTING_SEEDS == (101, 102, 103, 104, 105)
+    run.check_startable(small_config(), None)
+    run.check_startable(small_config(seeds=[1000, 1001, 100, 106]), None)
+    for seeds in ([101], [1000, 103], [105, 104]):
+        draft = small_config(seeds=seeds)
+        run.validate_config(copy.deepcopy(draft))          # a draft of a reporting config is a valid config
+        with pytest.raises(lbf.FormatError, match="is not marked reporting and names the reporting seed"):
+            run.check_startable(draft, None)
+        with pytest.raises(lbf.FormatError, match="reporting seed"):
+            run.check_startable(draft, "0" * 40)           # a commit id does not make it a reporting config
+    reporting = small_config(seeds=[101, 102], reporting=True)
+    run.check_startable(reporting, "0" * 40)
+    with pytest.raises(lbf.FormatError, match="commit id"):
+        run.check_startable(reporting, None)
+    run.check_startable(small_config(reporting=True), "0" * 40)
+
+    # Neither the driver nor a stage process starts such a config.
+    config_path = write_config(tmp_path, small_config(seeds=[101], key_counts=[200]))
+    out = tmp_path / "out"
+    driver = in_process_driver(out)
+    assert driver.drive(config_path, workers=1) == driver.EXIT_CONFIG
+    for stage_name in ("train", "eval"):
+        done = stage(stage_name, config_path, one_worker_run.environ(out), 200, 101, "ngram_d8",
+                     "--probes", str(probes_file))
+        assert done.returncode == run.EXIT_CONFIG and "reporting seed" in done.stderr, done.stderr
+    assert not (out / "runs").exists()
 
 
 @pytest.mark.parametrize("change, key", [
@@ -332,11 +365,16 @@ def test_resolve_dirs_requires_and_creates_the_three_directories(tmp_path):
 def test_a_stage_process_refuses_output_inside_this_checkout_or_a_public_tree(tmp_path, one_worker_run, probes_file):
     public = make_work_tree(tmp_path / "public", "https://github.com/yaatehr/learnedbloomfilter.git")
     git_tree = make_work_tree(tmp_path / "tree", None)
+    # A local clone of the public clone: its origin is a path on this file
+    # system, not the public URL.
+    local_clone = make_work_tree(tmp_path / "local-clone", str(public))
     cases = [
         ({"LBF_OUT": str(public / "out")}, "LBF_OUT"),
         ({"LBF_OUT": str(REPO_ROOT / "runs" / "x")}, "LBF_OUT"),
         ({"LBF_DATA": str(public / "data")}, "LBF_DATA"),
         ({"LBF_CACHE": str(git_tree / "cache")}, "LBF_CACHE"),
+        ({"LBF_OUT": str(local_clone / "out")}, "LBF_OUT"),
+        ({"LBF_DATA": str(local_clone / "data")}, "LBF_DATA"),
     ]
     for change, name in cases:
         env = directory_environ(tmp_path / "out", tmp_path / "data", tmp_path / "cache")
@@ -346,6 +384,81 @@ def test_a_stage_process_refuses_output_inside_this_checkout_or_a_public_tree(tm
         assert "PathPolicyError" in done.stderr and name in done.stderr
     assert not (public / "out").exists() and not (REPO_ROOT / "runs").exists()
     assert not (git_tree / "cache").exists() and not (tmp_path / "out" / "runs").exists()
+    assert not (local_clone / "out").exists() and not (local_clone / "data").exists()
+
+
+def make_bare_repository(root: Path, url: str | None) -> Path:
+    root.mkdir(parents=True)
+    (root / "HEAD").write_text("ref: refs/heads/main\n")
+    config = "[core]\n\tbare = true\n"
+    if url is not None:
+        config += f'[remote "origin"]\n\turl = {url}\n'
+    (root / "config").write_text(config)
+    return root
+
+
+def test_local_clones_of_a_public_tree_are_public_trees(tmp_path, monkeypatch):
+    public = make_work_tree(tmp_path / "public", "git@github.com:yaatehr/learnedbloomfilter.git")
+    private = make_work_tree(tmp_path / "private", None)
+    elsewhere = make_work_tree(tmp_path / "elsewhere", "https://example.org/someone/notes.git")
+    code = make_work_tree(tmp_path / "code", None)
+
+    def refused(tree: Path) -> bool:
+        assert run.is_public_tree(tree) == (run.is_public_tree(tree, max_depth=run.PUBLIC_ORIGIN_DEPTH))
+        try:
+            run.check_output_dir(tree / "runs", code_dir=code)
+        except lbf.PathPolicyError as error:
+            assert "public repository" in str(error)
+            assert run.is_public_tree(tree)
+            return True
+        assert not run.is_public_tree(tree)
+        return False
+
+    assert refused(public) and not refused(private) and not refused(elsewhere)
+
+    # Every way git writes a local origin.
+    assert refused(make_work_tree(tmp_path / "c1", str(public)))
+    assert refused(make_work_tree(tmp_path / "c2", str(public) + "/"))
+    assert refused(make_work_tree(tmp_path / "c3", str(public / ".git")))
+    assert refused(make_work_tree(tmp_path / "c4", f"file://{public}"))
+    assert refused(make_work_tree(tmp_path / "c5", f"file://localhost{public}"))
+    assert refused(make_work_tree(tmp_path / "c6", "../public"))            # relative to the work tree
+    # Through a bare mirror, named with or without its ".git".
+    mirror = make_bare_repository(tmp_path / "mirror.git", str(public))
+    assert refused(make_work_tree(tmp_path / "c7", str(mirror)))
+    assert refused(make_work_tree(tmp_path / "c8", str(tmp_path / "mirror")))
+    # A clone of a clone of a clone.
+    chain = public
+    for step in range(run.PUBLIC_ORIGIN_DEPTH):
+        chain = make_work_tree(tmp_path / f"chain{step}", str(chain))
+        assert refused(chain)
+    # One step further than the rule follows: refused, because what cannot
+    # be established is not accepted.
+    assert refused(make_work_tree(tmp_path / "too-deep", str(chain)))
+    assert not run.is_public_tree(make_work_tree(tmp_path / "shallow", str(private)), max_depth=1)
+
+    # Local clones of trees that are not public stay usable, also when the
+    # chain is long, ends nowhere or runs in a circle.
+    assert not refused(make_work_tree(tmp_path / "p1", str(private)))
+    assert not refused(make_work_tree(tmp_path / "p2", str(elsewhere)))
+    assert not refused(make_work_tree(tmp_path / "p3", str(tmp_path / "gone")))
+    assert not refused(make_work_tree(tmp_path / "p4", "file://otherhost/" + str(public).lstrip("/")))
+    assert not refused(make_work_tree(tmp_path / "p5", "otherhost:" + str(public).lstrip("/")))
+    first = make_work_tree(tmp_path / "loop-a", str(tmp_path / "loop-b"))
+    make_work_tree(tmp_path / "loop-b", str(first))
+    assert not refused(first)
+
+    # A checkout of this code is a public tree whatever remote it names: a
+    # fork, a copy without an origin, a clone whose origin is gone.
+    for name, url in (("fork", "https://example.org/someone/fork.git"), ("copy", None), ("lost", str(tmp_path / "gone"))):
+        tree = make_work_tree(tmp_path / name, url)
+        assert not refused(tree)
+        for marker in run.PACKAGE_MARKERS:
+            (tree / marker).parent.mkdir(parents=True, exist_ok=True)
+            (tree / marker).write_text("")
+        assert run.holds_this_package(tree) and refused(tree)
+        assert refused(make_work_tree(tmp_path / f"{name}-clone", str(tree)))
+    assert run.holds_this_package(REPO_ROOT) and run.is_public_tree(REPO_ROOT)
 
 
 # ---------------------------------------------------------------------------
@@ -357,24 +470,34 @@ def test_manifest_round_trip_and_resume_status(tmp_path):
     directory = tmp_path / "run"
     directory.mkdir()
     assert run.read_manifest(directory) is None
-    assert run.run_status(directory, "c", "k") is None
+    assert run.run_status(directory, "c", "k", "d") is None
     (directory / "model.f32.lbfm").write_bytes(b"12345")
     manifest = {
         "schema": run.MANIFEST_SCHEMA, "status": run.STATUS_TRAINED, "config_hash": "c", "code_hash": "k",
+        "dataset": {"name": "ds", "data_sha256": "d"},
         "files": {"model.f32.lbfm": {"bytes": 5, "sha256": "x"}}, "value": np.float64(1.5), "count": np.int64(3),
     }
     run.write_manifest(directory, manifest)
     assert run.read_manifest(directory)["value"] == 1.5 and run.read_manifest(directory)["count"] == 3
     assert not list(directory.glob(".*"))
-    assert run.run_status(directory, "c", "k") == run.STATUS_TRAINED
-    assert run.run_status(directory, "other", "k") is None
-    assert run.run_status(directory, "c", "other") is None
+    assert run.run_status(directory, "c", "k", "d") == run.STATUS_TRAINED
+    assert run.run_status(directory, "other", "k", "d") is None
+    assert run.run_status(directory, "c", "other", "d") is None
+    # A run made on other data than the dataset holds now is not resumed.
+    assert run.run_status(directory, "c", "k", "other") is None
+    assert run.run_status(directory, "c", "k", "") is None
+    run.write_manifest(directory, {key: value for key, value in manifest.items() if key != "dataset"})
+    assert run.run_status(directory, "c", "k", "d") is None
+    run.write_manifest(directory, {**manifest, "dataset": {"name": "ds"}})
+    assert run.run_status(directory, "c", "k", "d") is None and run.run_status(directory, "c", "k", "") is None
+    run.write_manifest(directory, {**manifest, "status": run.STATUS_COMPLETE})
+    assert run.run_status(directory, "c", "k", "d") == run.STATUS_COMPLETE
     (directory / "model.f32.lbfm").write_bytes(b"1234")
-    assert run.run_status(directory, "c", "k") is None
+    assert run.run_status(directory, "c", "k", "d") is None
     (directory / "model.f32.lbfm").unlink()
-    assert run.run_status(directory, "c", "k") is None
+    assert run.run_status(directory, "c", "k", "d") is None
     (directory / "manifest.json").write_text("{broken")
-    assert run.run_status(directory, "c", "k") is None
+    assert run.run_status(directory, "c", "k", "d") is None
     with pytest.raises(lbf.FormatError):
         run.read_manifest(directory)
 
@@ -476,9 +599,13 @@ def test_every_grid_cell_has_a_row_and_every_run_its_files(one_worker_run):
     frame = report.collect(one_worker_run.out / "runs")
     assert len(frame) == report.expected_cells(config) == 18
     cfg_hash, code_hash = run.config_hash(config), run.result_code_hash()
+    dirs = run.Dirs(out=one_worker_run.out, data=one_worker_run.data, cache=one_worker_run.cache)
+    data_digest = run.current_data_digest(config, 1, dirs)
+    assert set(frame["data_sha256"]) == {data_digest}
     for directory in directories:
         manifest = run.read_manifest(directory)
-        assert run.run_status(directory, cfg_hash, code_hash) == run.STATUS_COMPLETE
+        assert run.run_status(directory, cfg_hash, code_hash, data_digest) == run.STATUS_COMPLETE
+        assert run.run_status(directory, cfg_hash, code_hash, "0" * 64) is None
         assert manifest["config_hash"] == cfg_hash and manifest["code_hash"] == code_hash
         assert manifest["code_commit"] is None and manifest["reporting"] is False
         for name, record in manifest["files"].items():
@@ -694,13 +821,16 @@ def good_dataset(name: str = "planted") -> data.Dataset:
 
 def replace_lists(dataset: data.Dataset, keys=None, nonkeys=None) -> data.Dataset:
     """The dataset with a list replaced as it is given (no de-duplication,
-    no overlap rule), as a faulty builder would have stored it."""
+    no overlap rule), as a faulty builder would have stored it. The groups
+    are the true registrable domains of the strings, so the planted list is
+    the only fault."""
     keys = dataset.keys if keys is None else data.StrTable.from_list(keys)
     nonkeys = dataset.nonkeys if nonkeys is None else data.StrTable.from_list(nonkeys)
+    group_names, (key_group, nonkey_group) = data.index_groups(data.group_labels(keys), data.group_labels(nonkeys))
     return data.Dataset(
         name=dataset.name, kind=dataset.kind, keys=keys, nonkeys=nonkeys,
-        key_group=np.zeros(len(keys), dtype=np.int64), nonkey_group=np.arange(len(nonkeys), dtype=np.int64),
-        group_names=data.StrTable.from_list([b"g%d" % i for i in range(len(nonkeys))]), extras={}, meta={},
+        key_group=key_group, nonkey_group=nonkey_group, group_names=group_names, extras={},
+        meta={"grouping": dataset.meta["grouping"]},
     )
 
 
@@ -1045,6 +1175,87 @@ def test_rows_of_a_changed_config_are_kept_as_superseded(tmp_path, one_worker_ru
     assert tree_bytes(directory) == current and len(list((out / "runs" / "superseded").rglob("rows.csv"))) == 1
 
 
+def test_runs_on_a_replaced_stored_dataset_are_not_resumed(tmp_path, one_worker_run, in_process_driver, probes_file):
+    first = good_dataset()
+    config_path, env = stored_dataset_config(tmp_path, first, key_counts=[200, 300])
+    config = json.loads(config_path.read_text())
+    out, data_dir, cache = tmp_path / "out", tmp_path / "data", tmp_path / "cache"
+    dirs = run.Dirs(out=out, data=data_dir, cache=cache)
+    driver = in_process_driver(out, data_dir, cache)
+    cfg_hash, code_hash = run.config_hash(config), run.result_code_hash()
+    old_digest = run.data_sha256(first.meta)
+    assert run.current_data_digest(config, 1, dirs) == old_digest
+
+    # Half of the experiment on the first version of the dataset.
+    done = stage("train", config_path, env, 200, 1, "ngram_d8", "--probes", str(probes_file))
+    assert done.returncode == 0, done.stderr
+    done = stage("eval", config_path, env, 200, 1, "ngram_d8", "--probes", str(probes_file))
+    assert done.returncode == 0, done.stderr
+    done = stage("train", config_path, env, 300, 1, "ngram_d8", "--probes", str(probes_file))
+    assert done.returncode == 0, done.stderr
+    finished, trained = (out / "runs" / "planted" / n / "1" / "ngram_d8" for n in ("200", "300"))
+    assert run.run_status(finished, cfg_hash, code_hash, old_digest) == run.STATUS_COMPLETE
+    assert run.run_status(trained, cfg_hash, code_hash, old_digest) == run.STATUS_TRAINED
+    old_rows = (finished / "rows.csv").read_bytes()
+    assert {row["data_sha256"] for row in rows_text(finished / "rows.csv")} == {old_digest}
+
+    # The stored dataset is replaced under the same name.
+    keys, nonkeys = data.make_synthetic_hosts(4, 300, 1500)
+    second = data.build_dataset("planted", lbf.KIND_HOST, keys, nonkeys)
+    new_digest = run.data_sha256(second.meta)
+    assert new_digest != old_digest
+    shutil.rmtree(data_dir / "planted")
+    data.save_dataset(second, data_dir / "planted")
+    assert run.current_data_digest(config, 1, dirs) == new_digest
+    assert run.run_status(finished, cfg_hash, code_hash, new_digest) is None
+    assert run.run_status(trained, cfg_hash, code_hash, new_digest) is None
+
+    # The evaluation stage does not score the old model on the new data.
+    before = tree_bytes(trained)
+    done = stage("eval", config_path, env, 300, 1, "ngram_d8", "--probes", str(probes_file))
+    assert done.returncode == run.EXIT_CONFIG and "trained on other data" in done.stderr
+    assert tree_bytes(trained) == before
+
+    # A driver stopped at once by its time limit already counts no run as done.
+    assert driver.drive(config_path, workers=1, max_minutes=0) == 0
+    manifest = json.loads((out / "runs" / "planted" / "experiment.synth.json").read_text())
+    assert manifest["complete"] is False and manifest["model_runs_complete"] == 0
+    assert [entry["status"] for entry in manifest["runs"]] == [None, None]
+    assert (finished / "rows.csv").read_bytes() == old_rows
+
+    # The next one does both runs again, from the training stage, on the new
+    # data; the rows made on the old data are kept as superseded.
+    assert driver.drive(config_path, workers=2) == 0
+    manifest = json.loads((out / "runs" / "planted" / "experiment.synth.json").read_text())
+    assert manifest["complete"] is True
+    for directory in (finished, trained):
+        assert run.run_status(directory, cfg_hash, code_hash, new_digest) == run.STATUS_COMPLETE
+        assert run.read_manifest(directory)["dataset"]["data_sha256"] == new_digest
+        assert {row["data_sha256"] for row in rows_text(directory / "rows.csv")} == {new_digest}
+    logs = (out / "logs" / "planted__300__1__ngram_d8.train.log").read_text()
+    assert logs.count("=== ") == 1                      # the stage run by hand wrote no driver log
+    kept = list((out / "runs" / "superseded").rglob("rows.csv"))
+    assert len(kept) == 1 and kept[0].read_bytes() == old_rows
+    frame = report.collect(out / "runs")
+    assert set(frame["data_sha256"]) == {new_digest} and len(frame) == 2
+    report.check_combinable(frame)
+
+    # Had the old rows stayed in place, aggregation would refuse the mixture.
+    mixed = tmp_path / "mixed" / "runs"
+    shutil.copytree(out / "runs", mixed, ignore=shutil.ignore_patterns("superseded"))
+    (mixed / "planted" / "200" / "1" / "ngram_d8" / "rows.csv").write_bytes(old_rows)
+    with pytest.raises(report.AggregationError, match="different data digests"):
+        report.build(mixed, tmp_path / "mixed" / "r", tmp_path / "mixed" / "f")
+
+    # A stored dataset of another schema has no digest to resume against.
+    meta_path = data_dir / "planted" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta_path.write_text(json.dumps({**meta, "schema": 1}))
+    with pytest.raises(lbf.FormatError, match="no data digest"):
+        run.current_data_digest(config, 1, dirs)
+    assert driver.drive(config_path, workers=1) == driver.EXIT_CONFIG
+
+
 def test_the_driver_builds_the_report_only_for_a_complete_experiment(tmp_path, one_worker_run, in_process_driver):
     config_path = write_config(tmp_path, small_config())
     out = tmp_path / "out"
@@ -1054,15 +1265,53 @@ def test_the_driver_builds_the_report_only_for_a_complete_experiment(tmp_path, o
     assert driver.main([*arguments, "--max-minutes", "0"]) == 0
     assert not (out / "results").exists() and not (out / "figures").exists()
     assert driver.main(arguments) == 0
-    frame = report.read_rows(out / "results" / "metrics.csv")
+    # The report of an experiment goes to its own directories.
+    results, figures = out / "results" / "synth", out / "figures" / "synth"
+    assert driver.report_dirs(run.resolve_dirs(), small_config()) == (results, figures)
+    assert sorted(path.name for path in (out / "results").iterdir()) == ["synth"]
+    frame = report.read_rows(results / "metrics.csv")
     assert len(frame) == report.expected_cells(small_config()) == 2
-    assert sorted(path.name for path in (out / "figures").glob("pareto.*.png")) == [
+    assert sorted(path.name for path in figures.glob("pareto.*.png")) == [
         "pareto.syn.n200.png", "pareto.syn.n600.png",
     ]
+
+    # A second experiment on the same dataset name (another key count, so
+    # another run directory) has its own report; neither holds the other's rows.
+    second = small_config(name="second", key_counts=[300])
+    second_path = write_config(tmp_path, second, "second.json")
+    assert driver.main(["--config", str(second_path), "--workers", "1", "--report"]) == 0
+    assert list(report.read_rows(out / "results" / "second" / "metrics.csv")["n"]) == [300]
+    stamp = (results / "metrics.csv").stat().st_mtime_ns
+    assert driver.main(arguments) == 0                   # rebuilt from the two rows of "synth"
+    assert sorted(report.read_rows(results / "metrics.csv")["n"]) == [200, 600]
+    assert (results / "metrics.csv").stat().st_mtime_ns != stamp
+    # All rows under runs/ at once: two configs under one dataset name.
+    with pytest.raises(report.AggregationError, match="different configs"):
+        report.build(out / "runs", tmp_path / "all-r", tmp_path / "all-f")
+    assert len(report.build(out / "runs", tmp_path / "one-r", tmp_path / "one-f", experiment="second")) > 0
+
     # Rows that may not be combined make the command fail with the report's status.
     rows = out / "runs" / "syn" / "200" / "1" / "ngram_d8" / "rows.csv"
-    rows.write_text(rows.read_text().replace(run.result_code_hash(), "f" * 64))
+    original = rows.read_text()
+    rows.write_text(original.replace(run.result_code_hash(), "f" * 64))
     assert driver.main(arguments) == driver.EXIT_CONFIG
+    # So does a row set that is not the grid of the config: a row of another
+    # config hash, or a missing row.
+    rows.write_text(original.replace(run.config_hash(small_config()), "e" * 64))
+    assert driver.build_report(config_path) == driver.EXIT_CONFIG
+    rows.write_text(original.splitlines(keepends=True)[0])
+    assert driver.build_report(config_path) == driver.EXIT_CONFIG
+    rows.write_text(original)
+    assert driver.build_report(config_path) == driver.EXIT_OK
+    # A manifest that expects another number of rows than the report wrote.
+    manifest_path = out / "runs" / "syn" / "experiment.synth.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest_path.write_text(json.dumps({**manifest, "expected_rows": 3}))
+    assert driver.build_report(config_path) == driver.EXIT_CONFIG
+    # Result code other than the one the experiment was completed under: not built.
+    manifest_path.write_text(json.dumps({**manifest, "code_hash": "0" * 64}))
+    shutil.rmtree(results)
+    assert driver.build_report(config_path) == driver.EXIT_OK and not results.exists()
 
 
 def test_a_throughput_guard_stop_halts_the_driver(tmp_path, one_worker_run, in_process_driver):
@@ -1143,3 +1392,111 @@ def test_an_interrupted_driver_releases_its_locks_and_the_next_one_finishes(tmp_
     done = drive_subprocess(config_path, env, "--workers", "1")
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(list(out.rglob("rows.csv"))) == 1
+
+
+def _process_state(pid: int) -> str | None:
+    """State letter of a process from ``/proc`` (``Z`` for one that has
+    ended and waits to be reaped), or ``None`` if there is no such process."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat[stat.rindex(")") + 2:].split()[0]
+
+
+def _stage_children(pid: int) -> list[int]:
+    """Pids of the live stage processes whose parent is ``pid``."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            fields = stat[stat.rindex(")") + 2:].split()
+            command = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if fields[0] != "Z" and int(fields[1]) == pid and b"lbf.run" in command:
+            found.append(int(entry.name))
+    return found
+
+
+def test_a_stage_process_ends_when_its_driver_is_killed(tmp_path, one_worker_run):
+    if run._process_start_ticks(os.getpid()) is None:
+        pytest.skip("this system does not report process start times")
+    config = copy.deepcopy(SYNTHETIC_CONFIG)
+    config["training"].update(min_steps=20000, max_steps=20000)   # far longer than the test waits
+    config["models"] = [config["models"][0]]
+    config["key_counts"] = [200]
+    config_path = write_config(tmp_path, config)
+    out = tmp_path / "out"
+    env = one_worker_run.environ(out)
+    process = subprocess.Popen(
+        [sys.executable, str(REPO_ROOT / "scripts" / "drive.py"), "--config", str(config_path), "--workers", "1"],
+        env=env, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    stages: list[int] = []
+    try:
+        lock = out / "locks" / "syn__200__1__gru_e4_h4.lock"
+        deadline = time.time() + 120
+        while time.time() < deadline and process.poll() is None:
+            stages = _stage_children(process.pid) if lock.exists() else []
+            if stages:
+                break
+            time.sleep(0.1)
+        assert len(stages) == 1, "the driver did not start a stage process"
+        (stage_pid,) = stages
+        assert f"--driver-pid\0{process.pid}\0".encode() in Path(f"/proc/{stage_pid}/cmdline").read_bytes()
+        time.sleep(2.0)                                  # the stage is past its start-up
+        assert _process_state(stage_pid) not in (None, "Z"), "the stage ended before the driver was killed"
+
+        # Killed outright: the driver cannot stop its stage or release its lock.
+        process.send_signal(signal.SIGKILL)
+        process.wait(timeout=30)
+        deadline = time.time() + 30
+        while time.time() < deadline and _process_state(stage_pid) not in (None, "Z"):
+            time.sleep(0.1)
+        assert _process_state(stage_pid) in (None, "Z"), "the stage process outlived its driver"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        for pid in stages:
+            if _process_state(pid) not in (None, "Z"):
+                os.kill(pid, signal.SIGKILL)
+    # The lock is left behind and names a process that is gone; nothing is
+    # writing the run directory any more.
+    assert json.loads(lock.read_text())["pid"] == process.pid
+    assert not list(out.rglob("rows.csv")) and not list(out.rglob("manifest.json"))
+    snapshot = tree_bytes(out / "runs")
+    time.sleep(1.0)
+    assert tree_bytes(out / "runs") == snapshot
+
+    # The next driver reclaims the lock and does the run.
+    config["training"].update(min_steps=30, max_steps=60)
+    write_config(tmp_path, config)
+    done = drive_subprocess(config_path, env, "--workers", "1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(list(out.rglob("rows.csv"))) == 1 and not lock.exists()
+
+
+def test_a_stage_started_for_a_driver_that_is_gone_does_nothing(tmp_path, one_worker_run, probes_file):
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    out = tmp_path / "out"
+    env = one_worker_run.environ(out)
+    for stage_name in ("train", "eval"):
+        done = stage(stage_name, one_worker_run.config_path, env, 200, 1, "ngram_d8",
+                     "--probes", str(probes_file), "--driver-pid", str(gone.pid))
+        assert done.returncode == run.EXIT_CONFIG, done.stderr
+        assert "EnvironmentMismatch" in done.stderr and "the driver has ended" in done.stderr
+    assert not (out / "runs").exists()
+    # Started by a live parent that names itself, it runs.
+    done = stage("train", one_worker_run.config_path, env, 200, 1, "ngram_d8",
+                 "--probes", str(probes_file), "--driver-pid", str(os.getpid()))
+    assert done.returncode == 0, done.stderr
+    # The mechanism, asked in a process of its own (the request would
+    # otherwise bind this test process to whatever started it).
+    program = "import os; from lbf import run; print(run.tie_to_parent(os.getppid()))"
+    done = subprocess.run([sys.executable, "-c", program], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.strip() in ("pdeathsig", "poll"), done.stderr

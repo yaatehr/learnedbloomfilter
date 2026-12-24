@@ -431,6 +431,48 @@ def test_files_the_writer_cannot_produce_are_rejected(tmp_path):
     _rejected(tmp_path, i8[:16] + struct.pack("<f", float("inf")) + i8[20:])
     _rejected(tmp_path, i8[:16] + struct.pack("<f", 0.0) + i8[20:])                  # zero scale, non-zero values
     _rejected(tmp_path, i8[:-4] + struct.pack("<f", float("nan")))                   # the float32 bias
+    # A finite scale whose dequantised weights would overflow float32.
+    largest = float(np.finfo(np.float32).max)
+    _rejected(tmp_path, i8[:16] + struct.pack("<f", 3.0e38) + i8[20:])
+    _rejected(tmp_path, i8[:16] + struct.pack("<f", largest) + i8[20:])
+    edge = np.float32(largest) / np.float32(127)          # rounds up: 127 x edge overflows
+    with np.errstate(over="ignore"):
+        assert not np.isfinite(np.float32(127) * edge)
+    _rejected(tmp_path, i8[:16] + struct.pack("<f", float(edge)) + i8[20:])
+    # The largest scale whose dequantised weights are finite is accepted, and
+    # every weight read back is finite.
+    below = np.nextafter(edge, np.float32(0), dtype=np.float32)
+    assert np.isfinite(np.float32(127) * below)
+    path = tmp_path / "edge.lbfm"
+    path.write_bytes(i8[:16] + struct.pack("<f", float(below)) + i8[20:])
+    _header, tensors = serialize.read_model(path)
+    assert all(np.isfinite(t).all() for t in tensors)
+
+
+def test_the_quantiser_never_writes_a_scale_the_reader_refuses():
+    largest = np.finfo(np.float32).max
+    # At the float32 maximum 127 x scale overflows: refused when writing.
+    with pytest.raises(ValueError):
+        serialize.quantize(np.array([largest, 0.0, -1.0], dtype=np.float32))
+    # Just below, the tensor quantises and dequantises to finite values.
+    w = np.array([np.float32(largest) / np.float32(2), 0.0, -1.0], dtype=np.float32)
+    scale, q = serialize.quantize(w)
+    assert np.isfinite(np.float32(127) * scale)
+    assert np.isfinite(serialize.dequantize(scale, q)).all()
+    # Scan the floats just below the maximum: quantize either raises or gives
+    # a scale whose dequantised extreme is finite.
+    x = np.float32(largest)
+    raised = accepted = 0
+    for _ in range(64):
+        try:
+            scale, q = serialize.quantize(np.array([x, -x], dtype=np.float32))
+        except ValueError:
+            raised += 1
+        else:
+            accepted += 1
+            assert np.isfinite(serialize.dequantize(scale, q)).all()
+        x = np.nextafter(x, np.float32(0), dtype=np.float32)
+    assert raised >= 1 and accepted >= 1
 
 
 def test_invalid_size_fields_give_no_layout():

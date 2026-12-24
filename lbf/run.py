@@ -61,6 +61,10 @@ ENV_CACHE = "LBF_CACHE"
 #: Normalised ``owner/repo`` of the public repository. Outputs are
 #: never written inside a work tree whose origin is this repository.
 PUBLIC_OWNER_REPO = "yaatehr/learnedbloomfilter"
+#: Files at the top of every checkout of this code (path policy).
+PACKAGE_MARKERS = ("lbf/interfaces.py", "lbf/protocol.py", "scripts/drive.py")
+#: How many local-path origins the path policy follows from a work tree.
+PUBLIC_ORIGIN_DEPTH = 8
 
 #: Files whose bytes make up the result-code hash, relative to the
 #: package directory, in hash order. ``models`` stands for every ``*.py`` file
@@ -74,6 +78,13 @@ VARIANT_STANDARD = "standard"
 #: Variants a schema-1 config may name. Further variants (the unseen-keys
 #: experiment) are added when they are implemented.
 VARIANTS = (VARIANT_STANDARD,)
+
+#: Seeds reserved for reporting runs. A config that is not marked
+#: ``reporting`` may name them (a draft of a reporting config validates), but
+#: it does not start: results at these seeds are made only by configs marked
+#: ``reporting``, which run from a pinned checkout under a commit id. Trial
+#: and smoke runs use other seeds (:func:`check_startable`).
+REPORTING_SEEDS = (101, 102, 103, 104, 105)
 
 STATUS_TRAINED = "trained"
 STATUS_COMPLETE = "complete"
@@ -385,6 +396,32 @@ def load_config(path: Path) -> dict[str, Any]:
     return config
 
 
+def check_startable(config: Mapping[str, Any], code_commit: str | None) -> None:
+    """The two rules for starting model runs of a (valid) config:
+
+    * a config marked ``reporting`` needs the commit id of the run checkout;
+    * a config that is not marked ``reporting`` must not name a seed of
+      :data:`REPORTING_SEEDS`, so that no cell of a reporting grid is
+      computed, and seen, by a trial or smoke run.
+
+    Raises:
+        lbf.FormatError.
+    """
+    if config["reporting"]:
+        if not code_commit:
+            raise lbf.FormatError(
+                "a reporting config does not start without the commit id of the run checkout (--commit)"
+            )
+        return
+    reserved = sorted(set(config["seeds"]) & set(REPORTING_SEEDS))
+    if reserved:
+        raise lbf.FormatError(
+            f"config {config['name']!r} is not marked reporting and names the reporting seed(s) "
+            f"{', '.join(str(seed) for seed in reserved)}: it does not start. Seeds "
+            f"{REPORTING_SEEDS[0]}-{REPORTING_SEEDS[-1]} are run only by reporting configs; use another seed"
+        )
+
+
 def config_hash(config: Mapping[str, Any]) -> str:
     """SHA-256 (64 hex digits) of :func:`canonical_json` of the whole config.
     The thread setting and the stage variables are part of the config and so
@@ -561,10 +598,9 @@ def _git_dir(work_tree: Path) -> Path | None:
 _SECTION_RE = re.compile(r"^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+\"((?:[^\"\\]|\\.)*)\")?\s*\]")
 
 
-def origin_owner_repo(work_tree: Path) -> str | None:
-    """Normalised ``owner/repo`` of the ``origin`` remote of a work tree, read
-    from its git ``config`` file (following a ``.git`` file's ``gitdir:`` and a
-    linked work tree's ``commondir``); ``None`` if there is no origin."""
+def _common_git_dir(work_tree: Path) -> Path | None:
+    """The directory that holds the git ``config`` of a work tree (following a
+    ``.git`` file's ``gitdir:`` and a linked work tree's ``commondir``)."""
     git_dir = _git_dir(Path(work_tree))
     if git_dir is None:
         return None
@@ -576,8 +612,14 @@ def origin_owner_repo(work_tree: Path) -> str | None:
             target = None
         if target is not None:
             git_dir = target if target.is_absolute() else (git_dir / target)
+    return git_dir
+
+
+def _config_origin_url(git_dir: Path) -> str | None:
+    """The ``url`` of the ``origin`` remote in the ``config`` file of a git
+    directory, as written; ``None`` if there is none."""
     try:
-        text = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
+        text = (Path(git_dir) / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     in_origin = False
@@ -591,17 +633,115 @@ def origin_owner_repo(work_tree: Path) -> str | None:
             name, separator, value = line.partition("=")
             if separator and name.strip().lower() == "url":
                 url = value.strip()
-    if url is None:
+    return url
+
+
+def origin_url(work_tree: Path) -> str | None:
+    """The ``url`` of the ``origin`` remote of a work tree as its git
+    ``config`` file has it; ``None`` if there is no origin."""
+    git_dir = _common_git_dir(Path(work_tree))
+    return None if git_dir is None else _config_origin_url(git_dir)
+
+
+def origin_owner_repo(work_tree: Path) -> str | None:
+    """Normalised ``owner/repo`` of the ``origin`` remote of a work tree, read
+    from its git ``config`` file (following a ``.git`` file's ``gitdir:`` and a
+    linked work tree's ``commondir``); ``None`` if there is no origin."""
+    url = origin_url(work_tree)
+    return None if url is None else normalize_owner_repo(url)
+
+
+def _local_origin(url: str, base: Path) -> Path | None:
+    """The directory a remote URL names on this file system, or ``None`` for
+    a URL of another host. ``file://`` URLs and plain paths are local (a
+    relative path is taken from ``base``); ``scheme://`` and the scp-like
+    ``host:path`` are not."""
+    text = url.strip()
+    if text.lower().startswith("file://"):
+        rest = text[len("file://"):]
+        if not rest.startswith("/"):
+            # file://host/path: only the local host names this file system.
+            host, _, rest = rest.partition("/")
+            if host.lower() != "localhost":
+                return None
+            rest = "/" + rest
+        return Path(rest)
+    if "://" in text:
         return None
-    return normalize_owner_repo(url)
+    if ":" in text.split("/", 1)[0]:
+        return None
+    path = Path(os.path.expanduser(text))
+    return path if path.is_absolute() else Path(base) / path
+
+
+def _repository_at(path: Path) -> tuple[Path | None, Path | None]:
+    """``(work tree or None, git directory or None)`` of the repository a
+    local remote path names: a work tree (``path/.git``), a git directory
+    (``path`` itself holds ``config``: a bare repository, or the ``.git``
+    directory of a work tree, whose parent is then the work tree), or either
+    under ``path + ".git"``."""
+    for candidate in (Path(path), Path(str(path).rstrip("/") + ".git")):
+        if os.path.lexists(candidate / ".git"):
+            return candidate, _common_git_dir(candidate)
+        if (candidate / "config").is_file():
+            return (candidate.parent if candidate.name == ".git" else None), candidate
+    return None, None
+
+
+def holds_this_package(work_tree: Path) -> bool:
+    """True iff the work tree is a checkout of this code: it has the files
+    of :data:`PACKAGE_MARKERS` at its top. Such a tree is a copy of a public
+    repository whatever remote it names."""
+    return all((Path(work_tree) / marker).is_file() for marker in PACKAGE_MARKERS)
+
+
+def is_public_tree(work_tree: Path, max_depth: int = PUBLIC_ORIGIN_DEPTH) -> bool:
+    """True iff a work tree is a copy of the public repository:
+
+    * it is a checkout of this code (:func:`holds_this_package`); or
+    * its ``origin`` normalises to :data:`PUBLIC_OWNER_REPO` (exact
+      comparison); or
+    * its ``origin`` is a path on this file system (a clone of a clone) and
+      the repository there is public by these rules, followed for at most
+      ``max_depth`` steps. A chain longer than that counts as public: the
+      rule refuses what it cannot establish.
+
+    Only files are read; git is not called.
+    """
+    tree: Path | None = Path(work_tree)
+    git_dir = _common_git_dir(tree)
+    seen: set[str] = set()
+    for _ in range(max_depth + 1):
+        if tree is not None and holds_this_package(tree):
+            return True
+        if git_dir is None:
+            return False
+        identity = os.path.realpath(git_dir)
+        if identity in seen:
+            return False        # a cycle of local clones, none of them public
+        seen.add(identity)
+        url = _config_origin_url(git_dir)
+        if url is None:
+            return False
+        if normalize_owner_repo(url) == PUBLIC_OWNER_REPO:
+            return True
+        base = tree if tree is not None else git_dir
+        target = _local_origin(url, base)
+        if target is None:
+            return False
+        tree, git_dir = _repository_at(target)
+        if tree is None and git_dir is None:
+            return False        # the origin is not there to be read
+    return True
 
 
 def check_output_dir(path: Path, code_dir: Path | None = None, what: str = "output directory") -> None:
     """The rule for a directory that receives results or data: it must not lie
     inside the work tree that contains the running code (``code_dir``;
-    default: the directory of this package), nor inside any work tree whose
-    origin is :data:`PUBLIC_OWNER_REPO` (exact comparison of the normalised
-    name).
+    default: the directory of this package), nor inside any work tree that
+    is a copy of the public repository (:func:`is_public_tree`: a checkout
+    of this code, a tree whose origin is :data:`PUBLIC_OWNER_REPO`, or a
+    local clone of such a tree).
 
     Raises:
         lbf.PathPolicyError: naming ``what`` and the path.
@@ -614,7 +754,7 @@ def check_output_dir(path: Path, code_dir: Path | None = None, what: str = "outp
             f"{what} {str(path)!r} lies inside the work tree of the running code ({code_tree})"
         )
     for tree in trees:
-        if origin_owner_repo(tree) == PUBLIC_OWNER_REPO:
+        if is_public_tree(tree):
             raise lbf.PathPolicyError(
                 f"{what} {str(path)!r} lies inside a work tree of the public repository ({tree})"
             )
@@ -625,8 +765,8 @@ def check_dirs(dirs: Dirs, code_dir: Path | None = None) -> None:
 
     * ``out`` and ``data`` must not lie inside the work tree that contains the
       running code (``code_dir``; default: the directory of this package), nor
-      inside any work tree whose origin is :data:`PUBLIC_OWNER_REPO` (exact
-      string comparison of the normalised name): :func:`check_output_dir`.
+      inside any work tree that is a copy of the public repository
+      (:func:`is_public_tree`): :func:`check_output_dir`.
     * ``cache`` must not lie inside any git work tree.
 
     Raises:
@@ -704,11 +844,15 @@ def write_manifest(directory: Path, manifest: Mapping[str, Any]) -> None:
     _write_bytes_atomic(Path(directory) / "manifest.json", text.encode("utf-8"))
 
 
-def run_status(directory: Path, cfg_hash: str, code_hash: str) -> str | None:
+def run_status(directory: Path, cfg_hash: str, code_hash: str, data_digest: str) -> str | None:
     """Resume state of a run directory: :data:`STATUS_COMPLETE` or
     :data:`STATUS_TRAINED` if its manifest has that status **and** the same
-    config hash and result-code hash and every file it lists exists with the
-    recorded size; otherwise ``None`` (the run is to be done again)."""
+    config hash, result-code hash and ``data_sha256`` (``data_digest``: the
+    digest of the dataset as it is now, :func:`current_data_digest`) and
+    every file it lists exists with the recorded size; otherwise ``None``
+    (the run is to be done again). A run made on a dataset that has since
+    been replaced under the same name is therefore not resumed and not
+    counted as complete."""
     directory = Path(directory)
     try:
         manifest = read_manifest(directory)
@@ -717,6 +861,9 @@ def run_status(directory: Path, cfg_hash: str, code_hash: str) -> str | None:
     if manifest is None or manifest.get("status") not in (STATUS_TRAINED, STATUS_COMPLETE):
         return None
     if manifest.get("config_hash") != cfg_hash or manifest.get("code_hash") != code_hash:
+        return None
+    recorded = manifest.get("dataset")
+    if not isinstance(recorded, dict) or not data_digest or recorded.get("data_sha256") != data_digest:
         return None
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
@@ -853,6 +1000,59 @@ def release_lock(path: Path) -> None:
             pass
 
 
+def tie_to_parent(parent_pid: int) -> str:
+    """Make this process end when the process that started it ends.
+
+    A stage process works under a lock that its driver holds. If the driver
+    is killed outright, its lock becomes reclaimable while the stage would
+    still be writing the run directory; a stage tied to its driver ends
+    instead (SIGTERM, the same signal the driver sends when it is stopped).
+
+    Where the kernel offers it (Linux ``PR_SET_PDEATHSIG``) the signal is
+    requested there; elsewhere a daemon thread looks at the parent pid once
+    a second. In both cases the parent is checked once more afterwards, so a
+    parent that ended before the request was in place is noticed.
+
+    Args:
+        parent_pid: pid of the driver, as it passed it on the command line.
+
+    Returns:
+        ``"pdeathsig"`` or ``"poll"``: the mechanism in use.
+
+    Raises:
+        lbf.EnvironmentMismatch: the parent of this process is not
+            ``parent_pid`` (the driver is gone already, or the process was
+            not started by it).
+    """
+    import signal
+
+    mechanism = "poll"
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        PR_SET_PDEATHSIG = 1
+        if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0) == 0:
+            mechanism = "pdeathsig"
+    except (OSError, AttributeError, ImportError):
+        pass
+    if mechanism == "poll":
+        import threading
+
+        def watch() -> None:
+            while os.getppid() == parent_pid:
+                time.sleep(1.0)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+    if os.getppid() != int(parent_pid):
+        raise lbf.EnvironmentMismatch(
+            f"this stage process was started for the driver with pid {parent_pid}, which is not its parent "
+            f"(pid {os.getppid()}): the driver has ended"
+        )
+    return mechanism
+
+
 def pause_requested(dirs: Dirs, worker: int | None = None) -> bool:
     """True iff the pause flag exists: the file ``dirs.out / "PAUSE"`` (all
     workers) or ``dirs.out / f"PAUSE.{worker}"`` (one worker). A worker
@@ -919,7 +1119,9 @@ def _cached_directory(final: Path, write: Callable[[Path], None]) -> None:
 
 def data_sha256(dataset_meta: Mapping[str, Any]) -> str:
     """The ``data_sha256`` of a dataset: SHA-256 of :func:`canonical_json` of
-    the list digests recorded in its metadata."""
+    the digests recorded in its metadata (the string lists and, for a dataset
+    with groups, the group names, the group-id arrays and the grouping
+    parameters)."""
     return hashlib.sha256(canonical_json(dataset_meta["digests"])).hexdigest()
 
 
@@ -982,6 +1184,35 @@ def load_run_dataset(config: Mapping[str, Any], run_seed: int, dirs: Dirs, code_
     _cached_directory(root / "dataset", lambda tmp: data.save_dataset(built, tmp))
     _write_bytes_atomic(pointer, canonical_json({"data_sha256": digest}))
     return data.load_dataset(root / "dataset"), digest, root
+
+
+def current_data_digest(config: Mapping[str, Any], run_seed: int, dirs: Dirs, code_hash: str | None = None) -> str:
+    """The ``data_sha256`` of a config's dataset for a run seed as the
+    dataset is now. For a stored dataset it is formed from the digests in
+    its ``meta.json`` without reading the lists (every stage process verifies
+    the files against these digests when it loads the dataset); a generated
+    dataset is loaded or built as :func:`load_run_dataset` does.
+
+    Raises:
+        lbf.FormatError: a stored dataset without a readable ``meta.json`` of
+            the current dataset schema.
+    """
+    from lbf import data
+
+    spec = config["dataset"]
+    if spec["kind"] == "stored":
+        meta_path = dirs.data / spec["path"] / "meta.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="ascii"))
+            if meta["schema"] != data.DATASET_SCHEMA:
+                raise ValueError(f"schema {meta['schema']!r}, expected {data.DATASET_SCHEMA}")
+            if not isinstance(meta["digests"], dict) or not meta["digests"]:
+                raise ValueError("no digests")
+            return data_sha256(meta)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise lbf.FormatError(f"{meta_path}: no data digest ({error})") from error
+    _, digest, _ = load_run_dataset(config, run_seed, dirs, code_hash or result_code_hash())
+    return digest
 
 
 def key_count_total(config: Mapping[str, Any], run_seed: int, dirs: Dirs, code_hash: str | None = None) -> int:
@@ -1101,10 +1332,7 @@ def _enter_stage(stage: str, config: Mapping[str, Any], code_commit: str | None)
     envcheck.set_single_thread(strict_env=True)
     envcheck.assert_stage_environment(stage, config["runtime"])
     validate_config(config)
-    if config["reporting"] and not code_commit:
-        raise lbf.FormatError(
-            "a reporting config does not start without the commit id of the run checkout (--commit)"
-        )
+    check_startable(config, code_commit)
 
 
 def _budget_limited(flag: str) -> bool:
@@ -1337,12 +1565,13 @@ def _prepare_eval(
 
     directory = run_dir(dirs, run, n)
     manifest = read_manifest(directory)
-    if manifest is None or run_status(directory, cfg_hash, code_hash) is None:
+    recorded = None if manifest is None else manifest.get("dataset")
+    if isinstance(recorded, dict) and recorded.get("data_sha256") != data_digest:
+        raise lbf.FormatError(f"{directory}: the model was trained on other data (data_sha256 differs)")
+    if manifest is None or run_status(directory, cfg_hash, code_hash, data_digest) is None:
         raise lbf.FormatError(
             f"{directory}: no trained model of this config and result code (run the training stage first)"
         )
-    if manifest["dataset"]["data_sha256"] != data_digest:
-        raise lbf.FormatError(f"{directory}: the model was trained on other data (data_sha256 differs)")
     if (manifest.get("code_commit") or None) != (code_commit or None):
         raise lbf.FormatError(f"{directory}: the model was trained at another code commit")
 
@@ -1906,15 +2135,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         python -m lbf.run list  --config PATH
         python -m lbf.run train --config PATH --n N --seed S --model NAME
                                 [--commit ID] [--plugin MODULE]... [--probes PATH]
+                                [--driver-pid PID]
         python -m lbf.run eval  --config PATH --n N --seed S --model NAME
                                 [--commit ID] [--plugin MODULE]... [--probes PATH]
-                                [--rescore] [--canary PATH]
+                                [--driver-pid PID] [--rescore] [--canary PATH]
 
     ``list`` prints one JSON object per model run (``dataset``, ``n``,
     ``seed``, ``model``) in :func:`enumerate_model_runs` order. ``--n`` takes
     an integer or ``all``. ``--plugin`` imports a module with
     ``lbf.models.load_plugin_module``. ``--probes`` names the JSON file in
-    which the driver recorded the probe results of this invocation. Exit
+    which the driver recorded the probe results of this invocation.
+    ``--driver-pid`` is given by the driver: the stage ends when that process
+    does (:func:`tie_to_parent`). Exit
     status: 0 on success; 2 for an environment, path-policy or config error;
     3 for a halt condition (false negative, baseline self-check, size or data
     assertion, rescore difference, throughput guard); 1 otherwise.
@@ -1935,12 +2167,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage.add_argument("--commit", default=None)
         stage.add_argument("--plugin", action="append", default=[])
         stage.add_argument("--probes", type=Path, default=None)
+        stage.add_argument("--driver-pid", type=int, default=None)
         if name == "eval":
             stage.add_argument("--rescore", action="store_true")
             stage.add_argument("--canary", type=Path, default=None)
     args = parser.parse_args(argv)
 
     try:
+        if getattr(args, "driver_pid", None) is not None:
+            tie_to_parent(args.driver_pid)
         config = load_config(args.config)
         if args.command == "list":
             for run in enumerate_model_runs(config):

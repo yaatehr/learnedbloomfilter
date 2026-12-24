@@ -17,6 +17,7 @@ import zlib
 from fractions import Fraction
 
 import numpy as np
+import scipy.stats
 import pytest
 
 import lbf
@@ -39,20 +40,14 @@ def rng_for(seed):
 
 @pytest.fixture(scope="module")
 def real_bloom():
-    try:
-        bloom.size_filter(10, 0.5)
-        digests = bloom.hash_digests([b"probe"], HASH_SEED)
-        bloom.build_filter(digests, 1, 0.5, HASH_SEED).contains(digests)
-    except NotImplementedError:
-        pytest.skip("lbf.bloom is not implemented yet")
+    bloom.size_filter(10, 0.5)
+    digests = bloom.hash_digests([b"probe"], HASH_SEED)
+    assert bloom.build_filter(digests, 1, 0.5, HASH_SEED).contains(digests).all()
 
 
 @pytest.fixture(scope="module")
 def canonicalize(real_bloom):
-    try:
-        data.canonicalize("probe", lbf.KIND_HOST)
-    except NotImplementedError:
-        pytest.skip("lbf.data.canonicalize is not implemented yet")
+    data.canonicalize("probe", lbf.KIND_HOST)
     return data.canonicalize
 
 
@@ -733,6 +728,15 @@ def test_cell_metrics_are_complete_and_consistent(real_bloom, seed, target_text)
         assert m[f"{prefix}_fpr_analytic"] == bloom.analytic_fpr(n, flt.m, flt.k) <= fpr
         assert m[f"{prefix}_fp_test"] == int(flt.contains(inputs.test.digests).sum())
         assert m[f"{prefix}_fp_random"] == int(flt.contains(inputs.random_digests).sum())
+        # Measured rate and exact binomial interval on both query sets, the
+        # interval recomputed by scipy's own exact method.
+        for tag, queries in (("test", n_test), ("random", inputs.random_digests.shape[0])):
+            fp = m[f"{prefix}_fp_{tag}"]
+            assert m[f"{prefix}_fpr_{tag}"] == fp / queries
+            exact_ci = scipy.stats.binomtest(fp, queries).proportion_ci(0.95, method="exact")
+            assert m[f"{prefix}_{tag}_cp_lo"] == pytest.approx(exact_ci.low, rel=1e-9, abs=1e-15)
+            assert m[f"{prefix}_{tag}_cp_hi"] == pytest.approx(exact_ci.high, rel=1e-9, abs=1e-15)
+            assert m[f"{prefix}_{tag}_cp_lo"] <= m[f"{prefix}_fpr_{tag}"] <= m[f"{prefix}_{tag}_cp_hi"]
         assert flt.contains(inputs.keys.digests).all()
     assert m["n_random"] == inputs.random_digests.shape[0] and m["selfcheck"] == "pass"
 
@@ -1282,10 +1286,7 @@ def test_learned_filter_requires_a_backup_filter_and_loads_from_files(real_bloom
 
 
 def test_sampling_more_items_than_a_pool_holds_raises():
-    try:
-        sample = data.sample_indices(10, 10, 0)
-    except NotImplementedError:
-        pytest.skip("lbf.data.sample_indices is not implemented yet")
+    sample = data.sample_indices(10, 10, 0)
     assert sorted(sample.tolist()) == list(range(10))
     with pytest.raises(lbf.DataAssertionError):
         data.sample_indices(10, 11, 0)
@@ -1554,3 +1555,39 @@ def test_break_even_rejects_bad_sweeps():
     ):
         with pytest.raises(ValueError):
             protocol.break_even(ns, verdicts)
+
+
+def test_the_selected_threshold_overshoots_the_target_on_average(real_bloom):
+    # The selection takes the smallest total size among 49 candidates whose
+    # validation counts are correlated. A candidate looks small when its
+    # counted validation rate happens to fall below its true rate, so the
+    # winner's true rate lies above the target on average although every
+    # candidate is sized to the target with its own count. This is why
+    # rho_target (size at the target, as if the target were met exactly) is
+    # documented as optimistic and no verdict is formed from it: verdicts use
+    # the rate measured on the test pool. Scores are normal, so the true
+    # rate of a candidate is known in closed form.
+    rng = np.random.Generator(np.random.PCG64(11))
+    target = Fraction(1, 100)
+
+    def true_rate(candidate):
+        model_part = float(scipy.stats.norm.sf(candidate.tau))
+        backup = bloom.analytic_fpr(candidate.n_b, candidate.m, candidate.k) if candidate.n_b else 0.0
+        return model_part + (1.0 - model_part) * backup
+
+    selected, all_candidates = [], []
+    for _ in range(120):
+        key_scores = rng.normal(2.0, 1.0, 2000).astype(np.float32)
+        val_scores = rng.normal(0.0, 1.0, 5000).astype(np.float32)
+        selection = protocol.select_threshold(key_scores, val_scores, target, 6400, 1e-3)
+        (chosen,) = [c for c in selection.candidates if c.tau == selection.tau and c.total_bits == selection.total_bits][:1]
+        selected.append(true_rate(chosen) / float(target))
+        all_candidates.append(np.mean([true_rate(c) for c in selection.candidates]) / float(target))
+    mean = float(np.mean(selected))
+    se = float(np.std(selected) / math.sqrt(len(selected)))
+    # Above the target by clearly more than the simulation noise, and by more
+    # than an average candidate; but a bias of a few percent, not a failure
+    # of the budget rule.
+    assert mean - 3 * se > 1.0, (mean, se)
+    assert mean > float(np.mean(all_candidates)) + 0.01
+    assert mean < 1.15

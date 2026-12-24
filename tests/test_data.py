@@ -346,8 +346,15 @@ def test_build_dataset_removes_duplicates_after_canonicalisation():
     assert counts["nonkeys"]["read"] == 6 and counts["nonkeys"]["duplicates_removed"] == 3
     assert counts["keys"]["overlap_removed"] == counts["nonkeys"]["overlap_removed"] == 0
     assert dataset.meta["n_keys"] == 4 and dataset.meta["n_nonkeys"] == 3
-    assert dataset.meta["digests"] == {"keys": dataset.keys.digest(), "nonkeys": dataset.nonkeys.digest()}
-    assert dataset.meta["schema"] == 1 and dataset.meta["name"] == "t" and dataset.meta["kind"] == lbf.KIND_URL
+    assert dataset.meta["digests"] == {
+        "keys": dataset.keys.digest(), "nonkeys": dataset.nonkeys.digest(),
+        "groups": dataset.group_names.digest(),
+        "key_group": hashlib.sha256(dataset.key_group.astype("<i8").tobytes()).hexdigest(),
+        "nonkey_group": hashlib.sha256(dataset.nonkey_group.astype("<i8").tobytes()).hexdigest(),
+        "grouping": hashlib.sha256(json.dumps(
+            dataset.meta["grouping"], sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest(),
+    }
+    assert dataset.meta["schema"] == data.DATASET_SCHEMA == 2 and dataset.meta["name"] == "t" and dataset.meta["kind"] == lbf.KIND_URL
 
 
 def test_class_overlap_rule_a_string_in_both_classes_is_a_key():
@@ -923,10 +930,180 @@ def test_load_dataset_detects_changed_or_missing_files(tmp_path):
 
     directory = fresh("d")
     meta = json.loads((directory / "meta.json").read_text())
-    meta["schema"] = 2
+    meta["schema"] = data.DATASET_SCHEMA + 1
     (directory / "meta.json").write_text(json.dumps(meta))
     with pytest.raises(lbf.FormatError):
         data.load_dataset(directory)
+
+    # A dataset directory of the earlier schema, whose digests did not cover
+    # the grouping, is refused.
+    directory = fresh("e")
+    meta = json.loads((directory / "meta.json").read_text())
+    meta["schema"] = 1
+    for label in ("groups", "key_group", "nonkey_group", "grouping"):
+        del meta["digests"][label]
+    (directory / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(lbf.FormatError, match="schema"):
+        data.load_dataset(directory)
+
+
+def _rewrite_meta(directory, change):
+    meta = json.loads((directory / "meta.json").read_text())
+    change(meta)
+    (directory / "meta.json").write_text(json.dumps(meta))
+
+
+def test_load_dataset_binds_the_grouping_to_the_recorded_digests(tmp_path):
+    dataset = synthetic_dataset(n_keys=300, n_nonkeys=1500)
+
+    def fresh(name):
+        data.save_dataset(dataset, tmp_path / name)
+        return tmp_path / name
+
+    data.load_dataset(fresh("ok"))
+
+    # Group ids of the non-keys permuted on disk: same shape, same range.
+    directory = fresh("permuted")
+    ids = np.load(directory / "nonkey_group.npy")
+    permuted = np.random.default_rng(0).permutation(ids)
+    assert not np.array_equal(permuted, ids)
+    np.save(directory / "nonkey_group.npy", permuted)
+    with pytest.raises(lbf.FormatError, match="digest of nonkey_group"):
+        data.load_dataset(directory)
+
+    directory = fresh("keys-permuted")
+    ids = np.load(directory / "key_group.npy")
+    np.save(directory / "key_group.npy", ids[::-1].copy())
+    with pytest.raises(lbf.FormatError, match="digest of key_group"):
+        data.load_dataset(directory)
+
+    # One group name changed, same length: offsets and counts still agree.
+    directory = fresh("names")
+    blob = bytearray((directory / "groups.bin").read_bytes())
+    blob[0] = ord("z") if blob[0] != ord("z") else ord("y")
+    (directory / "groups.bin").write_bytes(bytes(blob))
+    with pytest.raises(lbf.FormatError, match="digest of groups"):
+        data.load_dataset(directory)
+
+    # The grouping record edited without its digest.
+    directory = fresh("record")
+    _rewrite_meta(directory, lambda meta: meta["grouping"].update(include_psl_private_domains=False))
+    with pytest.raises(lbf.FormatError, match="digest of grouping"):
+        data.load_dataset(directory)
+
+    # A missing digest or a missing record is refused as well.
+    directory = fresh("no-digest")
+    _rewrite_meta(directory, lambda meta: meta["digests"].pop("nonkey_group"))
+    with pytest.raises(lbf.FormatError, match="digest of nonkey_group"):
+        data.load_dataset(directory)
+    directory = fresh("no-record")
+    _rewrite_meta(directory, lambda meta: meta.pop("grouping"))
+    with pytest.raises(lbf.FormatError, match="grouping record"):
+        data.load_dataset(directory)
+
+
+def test_a_dataset_grouped_with_another_suffix_snapshot_is_refused(tmp_path):
+    dataset = synthetic_dataset(n_keys=100, n_nonkeys=600)
+    other = dict(dataset.meta["grouping"], suffix_snapshot_sha256="0" * 64)
+    assert other["suffix_snapshot_sha256"] != data.suffix_snapshot_sha256()
+    stale = replace(dataset, meta=dict(dataset.meta, grouping=other))
+    # Saved consistently (the digests cover the record), so only the
+    # comparison with the installed snapshot can catch it.
+    data.save_dataset(stale, tmp_path / "stale")
+    with pytest.raises(lbf.EnvironmentMismatch, match="suffix snapshot"):
+        data.load_dataset(tmp_path / "stale")
+    with pytest.raises(lbf.EnvironmentMismatch, match="suffix snapshot"):
+        data.make_split(stale, 101)
+    data.make_split(stale, 101, data.SPLIT_ITEM)        # an item split uses no grouping
+
+
+def test_the_data_identity_covers_the_grouping():
+    from lbf import run
+
+    raw_keys, raw_nonkeys = data.make_synthetic_hosts(3, 200, 900)
+    dataset = data.build_dataset("syn", lbf.KIND_HOST, raw_keys, raw_nonkeys)
+    base = run.data_sha256(dataset.meta)
+    assert base == run.data_sha256(data.build_dataset("syn", lbf.KIND_HOST, raw_keys, raw_nonkeys).meta)
+
+    def variant(**changes):
+        changed = replace(dataset, **changes)
+        return run.data_sha256(data._with_meta(changed, {"grouping": dataset.meta["grouping"]}).meta)
+
+    assert variant() == base
+    # Same strings, another assignment of group ids, other names, or another
+    # grouping record: another data identity each time.
+    permuted = np.random.default_rng(1).permutation(dataset.nonkey_group)
+    assert not np.array_equal(permuted, dataset.nonkey_group)
+    assert variant(nonkey_group=permuted) != base
+    assert variant(key_group=dataset.key_group[::-1].copy()) != base
+    names = dataset.group_names.to_list()
+    names[0] = names[0] + b"x"
+    assert variant(group_names=data.StrTable.from_list(names)) != base
+    icann = dict(dataset.meta["grouping"], include_psl_private_domains=False)
+    assert run.data_sha256(data._with_meta(dataset, {"grouping": icann}).meta) != base
+    snapshot = dict(dataset.meta["grouping"], suffix_snapshot_sha256="0" * 64)
+    assert run.data_sha256(data._with_meta(dataset, {"grouping": snapshot}).meta) != base
+
+
+def test_a_grouped_split_recomputes_the_groups_from_the_strings():
+    dataset = synthetic_dataset(seed=4, n_keys=300, n_nonkeys=6000)
+    recomputed = data.recomputed_group_ids(dataset, "nonkeys")
+    assert np.array_equal(recomputed, dataset.nonkey_group)
+    assert np.array_equal(data.recomputed_group_ids(dataset, "keys"), dataset.key_group)
+    split = data.make_split(dataset, 101)
+    assert split.stats["groups_disjoint"] is True and split.stats["labels_disjoint"] is True
+    assert data.make_split(dataset, 101, data.SPLIT_ITEM).stats["labels_disjoint"] is None
+
+    # Group ids that are valid, in range and stored consistently, but do not
+    # belong to the strings they label. Dealing such ids gives pools that are
+    # disjoint by id while registrable domains straddle the pools.
+    permuted = np.random.default_rng(2).permutation(dataset.nonkey_group)
+    mislabelled = data._with_meta(replace(dataset, nonkey_group=permuted), {"grouping": dataset.meta["grouping"]})
+    pools = data.deal_groups(permuted, data.derive_seed(101, "split"))
+    assert not data._pools_share_a_value([np.unique(permuted[index]) for index in pools])
+    labels = data.group_labels(dataset.nonkeys)
+    label_sets = [{labels[i] for i in pool.tolist()} for pool in pools]
+    assert (label_sets[0] & label_sets[1]) or (label_sets[0] & label_sets[2]) or (label_sets[1] & label_sets[2])
+    with pytest.raises(lbf.DataAssertionError, match="registrable domain"):
+        data.make_split(mislabelled, 101)
+    with pytest.raises(lbf.DataAssertionError, match="registrable domain"):
+        data.recomputed_group_ids(mislabelled, "nonkeys")
+
+    # Group names that are not the domains of the strings.
+    names = dataset.group_names.to_list()
+    renamed = data._with_meta(
+        replace(dataset, group_names=data.StrTable.from_list([b"g%06d" % i for i in range(len(names))])),
+        {"grouping": dataset.meta["grouping"]})
+    with pytest.raises(lbf.DataAssertionError, match="not among the group names"):
+        data.make_split(renamed, 101)
+    # Duplicate group names would let one domain carry two ids.
+    doubled = replace(dataset, group_names=data.StrTable.from_list([names[0]] + names[:-1]))
+    with pytest.raises(lbf.DataAssertionError, match="distinct"):
+        data.recomputed_group_ids(doubled, "nonkeys")
+    # No grouping record.
+    with pytest.raises(lbf.DataAssertionError, match="grouping record"):
+        data.make_split(replace(dataset, meta={}), 101)
+
+    # A grouping with ICANN suffixes only is recomputed with that setting.
+    labels_icann = [data.group_labels(t, icann_only=True) for t in (dataset.keys, dataset.nonkeys)]
+    names_icann, (kg, ng) = data.index_groups(*labels_icann)
+    assert len(names_icann) < len(names)       # private suffixes merged into their parent domains
+    icann = data._with_meta(
+        replace(dataset, group_names=names_icann, key_group=kg, nonkey_group=ng),
+        {"grouping": dict(dataset.meta["grouping"], include_psl_private_domains=False)})
+    assert data.make_split(icann, 101).stats["labels_disjoint"] is True
+    with pytest.raises(lbf.DataAssertionError):
+        data.make_split(replace(icann, meta=dataset.meta), 101)      # recorded as private-suffix grouping
+
+
+def test_check_cell_requires_a_grouped_split_that_recomputed_its_groups():
+    dataset, split = cell()
+    stats = dict(split.stats)
+    del stats["labels_disjoint"]
+    with pytest.raises(lbf.DataAssertionError, match="recomputed"):
+        data.check_cell(dataset, replace(split, stats=stats), 10)
+    with pytest.raises(lbf.DataAssertionError, match="recomputed"):
+        data.check_cell(dataset, replace(split, stats=dict(split.stats, labels_disjoint=None)), 10)
 
 
 def test_split_directory_round_trip(tmp_path):
@@ -966,7 +1143,11 @@ def test_swap_roles_exchanges_the_lists():
     assert np.array_equal(swapped.key_group, dataset.nonkey_group)
     assert np.array_equal(swapped.nonkey_group, dataset.key_group)
     assert swapped.meta["n_keys"] == len(dataset.nonkeys) and swapped.meta["n_nonkeys"] == len(dataset.keys)
-    assert swapped.meta["digests"] == {"keys": dataset.meta["digests"]["nonkeys"], "nonkeys": dataset.meta["digests"]["keys"]}
+    assert swapped.meta["digests"] == {
+        "keys": dataset.meta["digests"]["nonkeys"], "nonkeys": dataset.meta["digests"]["keys"],
+        "key_group": dataset.meta["digests"]["nonkey_group"], "nonkey_group": dataset.meta["digests"]["key_group"],
+        "groups": dataset.meta["digests"]["groups"], "grouping": dataset.meta["digests"]["grouping"],
+    }
     data.check_cell(swapped, data.make_split(swapped, 101), 100)
 
 

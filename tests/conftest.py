@@ -8,6 +8,11 @@ run cells start them as subprocesses (``scripts/drive.py`` or
 All tests use synthetic inputs generated in the test or by the package's own
 synthetic generators. No test reads a dataset file, and no expected value in a
 test derives from one.
+
+A test of this suite is skipped only for one of the reasons in
+:data:`ALLOWED_SKIP_REASONS`. Any other skip or expected failure is turned
+into a failure, so a run that passes is a run in which the code under test
+was executed.
 """
 
 from __future__ import annotations
@@ -28,6 +33,66 @@ from lbf.envcheck import set_single_thread
 set_single_thread()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+#: The only reasons a test may be skipped for (the start of the skip
+#: message). Both describe the host, not the code: the evaluation environment
+#: does not give bit-identical scores across batch compositions, so the
+#: bit-identity test has nothing to assert (the tolerance tests still run);
+#: or the system has no process start times to tell a reused pid by.
+ALLOWED_SKIP_REASONS = (
+    "self-probe 2 (lbf.envcheck.probe_chunk_invariance) reports no chunk invariance",
+    "this system does not report process start times",
+)
+
+_SKIP_PREFIX = "Skipped: "
+_unexpected_collection_skips: list[str] = []
+
+
+def _skip_reason(report: Any) -> str:
+    longrepr = report.longrepr
+    text = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr)
+    return text[len(_SKIP_PREFIX):] if text.startswith(_SKIP_PREFIX) else text
+
+
+def _skip_is_allowed(reason: str) -> bool:
+    return any(reason.startswith(allowed) for allowed in ALLOWED_SKIP_REASONS)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: Any, call: Any) -> Any:
+    """Turn every skip outside :data:`ALLOWED_SKIP_REASONS`, and every
+    expected failure, into a failure of the test."""
+    outcome = yield
+    report = outcome.get_result()
+    if hasattr(report, "wasxfail"):
+        expected = report.wasxfail
+        del report.wasxfail
+        report.outcome = "failed"
+        report.longrepr = f"expected failures are not accepted in this suite (xfail: {expected or 'no reason'})"
+    elif report.skipped:
+        reason = _skip_reason(report)
+        if not _skip_is_allowed(reason):
+            report.outcome = "failed"
+            report.longrepr = (
+                f"unexpected skip: {reason!r}. A test of this suite is skipped only for a reason listed in "
+                "tests/conftest.py (ALLOWED_SKIP_REASONS)."
+            )
+
+
+def pytest_collectreport(report: Any) -> None:
+    """A module skipped at collection runs none of its tests."""
+    if report.skipped:
+        _unexpected_collection_skips.append(f"{report.nodeid}: {_skip_reason(report)}")
+
+
+def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
+    if _unexpected_collection_skips and int(session.exitstatus) == 0:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    for line in _unexpected_collection_skips:
+        terminalreporter.write_line(f"UNEXPECTED SKIP at collection (counted as a failure): {line}", red=True)
 
 #: A small experiment on generated hostnames: two key counts, one seed, a
 #: recurrent model in both precisions and an n-gram model, three targets of

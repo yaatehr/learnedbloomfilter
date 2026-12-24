@@ -130,22 +130,30 @@ key_group.npy  nonkey_group.npy     int64
 extra_<name>.bin  extra_<name>.off.npy
 ```
 
-`meta.json` keys: `schema` (1), `name`, `kind`, `n_keys`, `n_nonkeys`,
+`meta.json` keys: `schema` (2), `name`, `kind`, `n_keys`, `n_nonkeys`,
 `n_groups`, `extras` (name -> count), `counts` (entries read, duplicates
 removed, overlap removed, non-ASCII strings, strings with a byte outside the
 kind's alphabet; per list), `sources` (list of `{path or url, sha256}`),
 `grouping` (`tldextract` version, `include_psl_private_domains`,
 `suffix_snapshot_sha256`), `digests` (`keys`, `nonkeys`, each extra:
-`StrTable.digest`). The `data_sha256` column of a metrics row is the SHA-256
-of `lbf.run.canonical_json(meta["digests"])`.
+`StrTable.digest`; for a dataset with groups also `groups` (the digest of the
+group-name table), `key_group`, `nonkey_group` (SHA-256 of the int64
+little-endian bytes) and `grouping` (SHA-256 of the grouping record as sorted
+compact JSON)). The `data_sha256` column of a metrics row is the SHA-256 of
+`lbf.run.canonical_json(meta["digests"])`, so it identifies the strings and
+their grouping. `load_dataset` verifies every digest and refuses a dataset
+grouped with another suffix snapshot than the installed one.
 
 ### 4.3 `Split` (`lbf.data`)
 
 `train_idx`, `val_idx`, `test_idx`: sorted `int64` index arrays into
 `dataset.nonkeys`; `key_perm`: `int64` permutation of the keys, the key set of
 size n being `keys.take(key_perm[:n])`; `stats` (pool sizes, groups per pool,
-largest-group shares, `groups_disjoint`). Split types: `"grouped"` and
-`"item"`. On disk: `train_idx.npy`, `val_idx.npy`, `test_idx.npy`,
+largest-group shares, `groups_disjoint`, `labels_disjoint`). Split types:
+`"grouped"` and `"item"`. When a grouped split is built, the group ids of the
+non-keys are recomputed from the strings and must equal the stored ids
+(`lbf.data.recomputed_group_ids`); the pools must be disjoint by stored id
+and by recomputed registrable domain. On disk: `train_idx.npy`, `val_idx.npy`, `test_idx.npy`,
 `key_perm.npy`, `split.json`.
 
 ### 4.4 Features and the window table (`lbf.encode`, `lbf.models`)
@@ -281,7 +289,7 @@ SHA-256 of the canonical JSON of the whole object (`lbf.run.config_hash`).
 |---|---|---|
 | `schema` | int | 1 |
 | `name` | str | experiment name (`[a-z0-9_]+`); the `experiment` column and the name of the experiment manifest |
-| `reporting` | bool | a reporting config does not start without a code commit id |
+| `reporting` | bool | a reporting config does not start without a code commit id; a config that is not one does not start at a seed of `lbf.run.REPORTING_SEEDS` (`lbf.run.check_startable`). Validation accepts both, so a draft of a reporting config can be checked |
 | `variant` | str | `"standard"`. Other variants are added when they are implemented |
 | `label` | str | free text on one line, copied to the `label` column |
 | `dataset` | object | see below |
@@ -313,9 +321,10 @@ Model entry: `name` (`[a-z0-9_]+`, unique), `type` (`gru`, `lstm`, `ngram`,
 `log2_d`; none), `precisions` (non-empty sub-list of `["float32", "int8"]`),
 and optionally `window`, `key_counts`, `plugin`, `options`.
 
-`configs/smoke.json` is the config of the end-to-end smoke run (one seed, all
-keys, one recurrent and one n-gram model; not a reporting config). Its
-dataset is read from `LBF_DATA`.
+`configs/smoke.json` is the config of the end-to-end smoke run (one
+development seed, all keys, one recurrent and one n-gram model; not a
+reporting config, so it names no reporting seed). Its dataset is read from
+`LBF_DATA`.
 
 ## 8. Run outputs, manifest, cache, locks
 
@@ -363,7 +372,7 @@ file is present with the recorded size (`lbf.run.run_status`). A run whose
 manifest says `trained` resumes at the evaluation stage.
 
 `data_sha256` identifies the data a row was computed from: the SHA-256 of the
-canonical JSON of the dataset's name, kind and list digests.
+canonical JSON of the dataset's digests (string lists and grouping, 4.2).
 
 A stage that finds a run directory of another config hash or result-code
 hash starts the run again. If that directory holds rows it is first moved to
@@ -446,11 +455,16 @@ per file: relative POSIX path, a zero byte, 8-byte little-endian length,
 content.
 
 Path policy (`lbf.run.check_dirs`): `LBF_OUT` and `LBF_DATA` must not lie in
-the work tree of the running code nor in any work tree whose origin is the
-public repository; `LBF_CACHE` must not lie in any git work tree. Work trees
-and their origin are found by reading files (`.git`, a `gitdir:` file, its
-`commondir`, the `config`), never by calling git; repository names are
-compared as exact normalised `owner/repo` strings.
+the work tree of the running code nor in any work tree that is a copy of the
+public repository (`lbf.run.is_public_tree`): a tree whose origin is the
+public repository, a tree whose origin is a path on this file system that
+leads to such a tree (a clone of a clone, followed for at most
+`PUBLIC_ORIGIN_DEPTH` steps; a longer chain is refused), or any checkout of
+this code whatever remote it names (`lbf.run.holds_this_package`).
+`LBF_CACHE` must not lie in any git work tree. Work trees and their origin
+are found by reading files (`.git`, a `gitdir:` file, its `commondir`, the
+`config`), never by calling git; repository names are compared as exact
+normalised `owner/repo` strings.
 `lbf.run.check_output_dir(path)` applies the output rule to one directory;
 `lbf.report.build` uses it for the results and figures directories.
 
@@ -523,14 +537,16 @@ Cell (`protocol.CELL_METRICS`):
 | `fp_top1_share`, `fp_top5_share`, `fp_groups` | float, float, int | concentration of test false positives over groups |
 | `rho` | float | T / file bits of the baseline built at `S(n, eps_hat)`; empty if `eps_hat = 0` |
 | `rho_plus`, `rho_minus` | float | T / F(n, eps_hi); T / F(n, eps_lo), 0 when `eps_lo = 0` |
-| `rho_target` | float | T / file bits of the baseline built at `S(n, target)` |
+| `rho_target` | float | T / file bits of the baseline built at `S(n, target)`. Secondary: the selected threshold realises more than the target on average (see `protocol.select_threshold`), so this ratio is optimistic for the learned filter; it enters no verdict |
 | `total_bits_fuse`, `rho_fuse`, `rho_fuse_plus`, `rho_fuse_minus` | float | the same against the idealised fuse-class line (c = 1.125), backup costed with c |
 | `total_bits_info`, `rho_info`, `rho_info_plus`, `rho_info_minus` | float | the same against the information bound (c = 1) |
 | `backup_only`, `backup_only_plus`, `backup_only_minus` | float | `(T - M)` over F(n, eps_hat), F(n, eps_hi), F(n, eps_lo) |
 | `backup_bits_per_key`, `bloom_bits_per_key`, `n_star` | float | g, b and the structural break-even `M / (b - g)`; `inf` means none |
 | `cond_lhs`, `cond_rhs`, `cond_holds` | float, float, bool | the per-cell size condition with the test model FPR, `fn` and `backup_m / n_b` |
 | `seed_win`, `seed_lose` | bool | `rho_plus < 1`; `rho_minus > 1` |
-| `base_target_k`, `_m`, `_bits`, `_fpr_analytic`, `_fp_test`, `_fp_random`, `_sha256` | | baseline built at `S(n, target)`: size, analytic FPR, false positives among the test non-keys and among the random strings, file digest |
+| `base_target_k`, `_m`, `_bits`, `_fpr_analytic`, `_sha256` | | baseline built at `S(n, target)`: size, analytic FPR, file digest |
+| `base_target_fp_test`, `_fpr_test`, `_test_cp_lo`, `_test_cp_hi` | int, float, float, float | its false positives among the test non-keys, the measured rate `fp / n_test` and the Clopper-Pearson 95% interval of that rate |
+| `base_target_fp_random`, `_fpr_random`, `_random_cp_lo`, `_random_cp_hi` | int, float, float, float | the same among the `n_random` random strings |
 | `base_hat_*` | | the same for the baseline built at `S(n, eps_hat)` |
 | `n_random` | int | number of random strings queried |
 | `selfcheck` | str | `pass` (a failing baseline halts before any row is written) |
@@ -618,10 +634,36 @@ The package is not installed into the environment: code is imported from the
 checkout it runs in (`python -m ...` from the repository root; the scripts add
 the repository root to `sys.path`; pytest uses `pythonpath = ["."]`).
 
-`scripts/drive.py --report` builds the report from `$LBF_OUT/runs` into
-`$LBF_OUT/results` and `$LBF_OUT/figures` when its invocation leaves every
-model run of the config complete, so one command takes a config to a metrics
-table and figures.
+`scripts/drive.py --report` builds the report of the config's experiment
+from its rows under `$LBF_OUT/runs` into `$LBF_OUT/results/<experiment>` and
+`$LBF_OUT/figures/<experiment>` when its invocation leaves every model run of
+the config complete, so one command takes a config to a metrics table and
+figures. It calls `python -m lbf.report --config`, which takes the rows of
+that experiment only and requires them to be exactly the config's grid under
+its config hash; the driver compares the row count with the experiment
+manifest as well.
+
+What `lbf.report` combines (`check_combinable`): one result-code hash; one
+`data_sha256` per dataset name; one config hash and one split type per
+(dataset, variant); one `eval_env` unless `--allow-mixed-eval-env`. The
+tables and figures form their cells from (dataset, variant, n, target, ...)
+and never from the experiment, so without these rules the rows of two
+experiments, or of two stored versions of a dataset, would be pooled as seeds
+of one cell. A run tree that holds several experiments on one dataset name
+is reported one experiment at a time (`--experiment NAME` or `--config
+FILE`).
+
+Resume (`lbf.run.run_status`): a run directory counts as trained or complete
+only under the same config hash, result-code hash and `data_sha256` as the
+dataset has now (`lbf.run.current_data_digest`, taken by the driver once per
+invocation). A stored dataset replaced under the same name therefore makes
+its runs "not done": they are run again and their rows move to
+`runs/superseded/`.
+
+Every stage process the driver starts is given `--driver-pid` and ties itself
+to that process (`lbf.run.tie_to_parent`): when the driver ends, however it
+ends, its stage processes end too. A lock left by a killed driver therefore
+has no writer behind it when another driver reclaims it.
 
 `lbf.report.build` writes, into the results directory: `metrics.csv` (the run
 files' rows, line for line), `env_pairs.csv`, and per baseline (`bloom`,
@@ -755,14 +797,31 @@ Choices that are fixed here.
     (the fuse-class line labelled idealised); filled markers and solid lines
     are float32, open markers and dashed lines int8; PNG files carry no
     software or time metadata, so a figure rebuilt from the same CSV is the
-    same file.
+    same file. The axes are logarithmic, so some rows cannot be drawn as a
+    point with a two-sided bar; none is left out without a count. Ratio
+    figure: an optimistic ratio of 0 is a bar to the lower edge ending in a
+    caret; a row with no point ratio is an open marker at its conservative
+    ratio with such a bar; an infinite or undefined ratio is a caret at the
+    upper edge; the numbers of each, and of rows without a built filter,
+    are printed under the panels. Pareto figure: the caption counts the
+    cells and the built baseline filters that have no marker.
+39. A test may be skipped only because of the host (no chunk invariance in
+    the evaluation environment; no process start times). Every other skip
+    or expected failure fails the run.
+40. Group ids are bound to the strings: the dataset digests cover the group
+    names, both id arrays and the grouping parameters (private-suffix
+    setting, suffix-list snapshot hash), `load_dataset` verifies them and
+    compares the snapshot hash with the installed one, and a grouped split
+    recomputes every non-key's group from its string before it deals the
+    groups, and asserts pool disjointness on the recomputed labels too
+    (`stats["labels_disjoint"]`, required by `check_cell`).
 
 ## 13. Names beyond the first skeleton
 
 Public names that were added while the modules were implemented, so that no
 caller needs a private one:
 
-- `lbf.data`: `DATASET_SCHEMA`, `check_dataset_spec`.
+- `lbf.data`: `DATASET_SCHEMA`, `check_dataset_spec`, `recomputed_group_ids`.
 - `lbf.synth_timestamps`: `class_sizes`.
 - `lbf.encode`: `resolve_window`, `check_window_table`.
 - `lbf.envcheck`: `eval_probes`, `STATIC_FINGERPRINT_FIELDS`,
@@ -772,11 +831,21 @@ caller needs a private one:
   `HaltCondition`, `ThroughputError`, `exit_status_of`, the `--probes`
   option, and the constants `RESERVED_DATASET_NAMES`, `TIMING_COLUMNS`,
   `RESCORE_ABS`, `RESCORE_REL`, `RESCORE_SAME`, `RESCORE_OTHER`,
-  `PRECISION_SHORT`, `EXIT_OK`, `EXIT_ERROR`, `EXIT_CONFIG`, `EXIT_HALT`.
+  `PRECISION_SHORT`, `EXIT_OK`, `EXIT_ERROR`, `EXIT_CONFIG`, `EXIT_HALT`;
+  `current_data_digest`, `check_startable`, `REPORTING_SEEDS`,
+  `tie_to_parent` and the `--driver-pid` option, `origin_url`,
+  `is_public_tree`, `holds_this_package`, `PACKAGE_MARKERS`,
+  `PUBLIC_ORIGIN_DEPTH`. `run_status` takes the dataset's current
+  `data_sha256` as its fourth argument.
 - `lbf.report`: `csv_text`, `frame_csv`, `read_roc`, `TAU_TABLE_COLUMNS`,
-  `TEXT_COLUMNS`, `INT_COLUMNS`, `BOOL_COLUMNS`, the table column tuples.
-  `figure_roc` takes a mapping from (model name, precision) to a threshold
-  table; `figure_pareto` and `figure_ratio` take the variant.
+  `TEXT_COLUMNS`, `INT_COLUMNS`, `BOOL_COLUMNS`, the table column tuples;
+  `select_experiment`, `expected_cell_keys`, `check_against_config`, the
+  `experiment` and `config` arguments of `build` and the `--experiment` and
+  `--config` options. `figure_roc` takes a mapping from (model name,
+  precision) to a threshold table; `figure_pareto` and `figure_ratio` take
+  the variant and return the counts they state in the figure (rows drawn as
+  a point, bars that leave the panel, rows and baselines without a mark).
+- `scripts/drive.py`: `report_dirs`.
 
 ## 14. Public acceptance checks and where they go
 
@@ -825,8 +894,11 @@ Each is a pytest test on synthetic inputs.
   integer arithmetic.
 - `tests/test_report.py`: row count equals the number of grid cells; figure
   rebuilt from the CSV alone, byte for byte; aggregation refuses mixed
-  result-code hashes and mixed `eval_env` without its flag; the tables on
-  hand-made rows; superseded rows are not read.
+  result-code hashes, mixed `eval_env` without its flag, and rows of two
+  configs, two data digests or two split types under one dataset; a report
+  for one experiment is checked against its config; the tables on hand-made
+  rows; superseded rows are not read; the ratio and Pareto figures account
+  for every row they cannot draw as a point.
 - `tests/test_run.py`, `tests/test_envcheck.py`: two runs of every cell give
   identical model files, filter files, threshold tables, rows (timings
   excepted), `train_env` and `eval_env`, with one worker or three; an
@@ -834,10 +906,16 @@ Each is a pytest test on synthetic inputs.
   reproduces every row and filter in the same environment, and a planted
   canary digest sends it down the fallback path without overwriting a row; a
   tampered row or filter digest is a halt condition; resume skips finished
-  runs and continues a trained one at its evaluation; `LBF_OUT` inside the
-  public clone or the running checkout aborts; `LBF_CACHE` inside a git work
-  tree aborts; a reporting config without a commit id aborts; each planted
+  runs and continues a trained one at its evaluation, and does neither for a
+  run made on a stored dataset that has been replaced; `LBF_OUT` inside the
+  public clone, a local clone of it or the running checkout aborts;
+  `LBF_CACHE` inside a git work tree aborts; a reporting config without a
+  commit id aborts, and so does a config that is not one at a reporting
+  seed; a stage process ends when its driver is killed; each planted
   data violation aborts; a charged T different from the on-disk bytes aborts;
   a dead-pid lock and a lock older than 3 h are reclaimed; an interrupted
   driver releases its locks; the thread helper can be called twice.
+- `tests/conftest.py`: a test is skipped only for one of two documented
+  reasons that describe the host; any other skip or expected failure fails
+  the run (`tests/test_skeleton.py` checks this on planted tests).
 """
