@@ -13,7 +13,10 @@ Rules:
   experiment, so rows of two configs, two stored versions of a dataset or
   two split types under one (dataset, variant) are refused as well; a run
   tree that holds several experiments on one dataset is reported one
-  experiment at a time (``--experiment`` or ``--config``).
+  experiment at a time (``--experiment`` or ``--config``);
+* a dataset generated from the run seed has different data for every seed by
+  design: for such a dataset, named by the config or by ``per_seed_data``,
+  the rule is one data digest per seed instead of one per dataset.
 
 The verdict, family-selection and break-even rules themselves are in
 ``lbf.protocol`` (they are part of the result code); this module applies them
@@ -41,7 +44,7 @@ import math
 import os
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Sequence
 
 import lbf
 from lbf.protocol import CELL_METRICS
@@ -303,7 +306,9 @@ def env_pair_counts(df: "pd.DataFrame") -> "pd.DataFrame":
     return counts.rename("rows").reset_index()
 
 
-def check_combinable(df: "pd.DataFrame", allow_mixed_eval_env: bool = False) -> None:
+def check_combinable(
+    df: "pd.DataFrame", allow_mixed_eval_env: bool = False, per_seed_data: Collection[str] = (),
+) -> None:
     """Refuse rows that must not be aggregated together.
 
     The tables and figures form their cells from (dataset, variant, n,
@@ -311,9 +316,18 @@ def check_combinable(df: "pd.DataFrame", allow_mixed_eval_env: bool = False) -> 
     values, so rows that agree in them must come from one experiment on one
     version of the data.
 
+    Args:
+        per_seed_data: names of datasets that are generated from the run seed
+            (``lbf.data.dataset_is_seed_dependent``: every seed has its own
+            data by design). For these the rule is one ``data_sha256`` per
+            (dataset, seed) instead of one per dataset. :func:`build` takes
+            the names from the config; a caller that passes none gets the
+            strict rule.
+
     Raises:
         AggregationError: more than one ``code_hash``; more than one
-            ``data_sha256`` under one dataset name; more than one
+            ``data_sha256`` under one dataset name (under one dataset name
+            and seed for a dataset in ``per_seed_data``); more than one
             ``config_hash`` (two experiments, or two versions of one
             experiment's config) or more than one ``split_type`` under one
             (dataset, variant); or more than one ``eval_env`` without
@@ -325,7 +339,17 @@ def check_combinable(df: "pd.DataFrame", allow_mixed_eval_env: bool = False) -> 
     if len(hashes) > 1:
         short = ", ".join(h[:12] for h in hashes)
         raise AggregationError(f"rows of {len(hashes)} different result-code hashes are not combined ({short})")
+    per_seed_data = set(per_seed_data)
     for dataset, part in df.groupby("dataset", sort=True):
+        if dataset in per_seed_data:
+            for seed, of_seed in part.groupby("seed", sort=True):
+                digests = sorted(set(of_seed["data_sha256"]))
+                if len(digests) > 1:
+                    raise AggregationError(
+                        f"dataset {dataset!r}, seed {int(seed)}: rows of {len(digests)} different data digests "
+                        f"are not combined ({', '.join(d[:12] for d in digests)})"
+                    )
+            continue
         digests = sorted(set(part["data_sha256"]))
         if len(digests) > 1:
             raise AggregationError(
@@ -612,19 +636,25 @@ def _cells(df: "pd.DataFrame", by: Sequence[str]) -> list[tuple[tuple[Any, ...],
     return sorted(groups, key=order)
 
 
-def config_table(df: "pd.DataFrame", baseline: str = BASELINE_BLOOM) -> "pd.DataFrame":
+def config_table(
+    df: "pd.DataFrame", baseline: str = BASELINE_BLOOM, per_seed_data: Collection[str] = (),
+) -> "pd.DataFrame":
     """Per-configuration table: one row per (dataset, variant, n, target,
     model, precision) with the across-seed summary (mean and range of the
     ratio, the t-interval on its mean log, worst count and cluster status)
     and the verdict of ``lbf.protocol.verdict`` against the named baseline.
     Columns: :data:`CONFIG_TABLE_COLUMNS`.
 
+    Args:
+        per_seed_data: as :func:`check_combinable` (the same in every table
+            and figure function of this module).
+
     Raises:
         ValueError: unknown baseline.
         AggregationError: more than one result-code hash.
     """
     _check_baseline(baseline)
-    check_combinable(df, allow_mixed_eval_env=True)
+    check_combinable(df, allow_mixed_eval_env=True, per_seed_data=per_seed_data)
     records = []
     for key, group in _cells(df, ("dataset", "variant", "n", "eps_target", "model", "precision")):
         rows = _sorted_rows(group)
@@ -652,14 +682,16 @@ def _common_configs(df: "pd.DataFrame") -> dict[tuple[str, str, str], set[str]]:
     return common
 
 
-def _family_cells(df: "pd.DataFrame", baseline: str, common_configs_only: bool) -> list[dict[str, Any]]:
+def _family_cells(
+    df: "pd.DataFrame", baseline: str, common_configs_only: bool, per_seed_data: Collection[str] = (),
+) -> list[dict[str, Any]]:
     """One record per (dataset, variant, n, target, family): the table columns
     plus, under ``"_rows"``, each seed's selected row (``None`` for a seed
     with no configuration of status ok)."""
     from lbf import protocol
 
     _check_baseline(baseline)
-    check_combinable(df, allow_mixed_eval_env=True)
+    check_combinable(df, allow_mixed_eval_env=True, per_seed_data=per_seed_data)
     families = df[df["family"] != ""]
     common = _common_configs(df) if common_configs_only else None
     records = []
@@ -702,6 +734,7 @@ def family_table(
     df: "pd.DataFrame",
     baseline: str = BASELINE_BLOOM,
     common_configs_only: bool = False,
+    per_seed_data: Collection[str] = (),
 ) -> "pd.DataFrame":
     """Per-family table: for each (dataset, variant, n, target, seed) the
     family's configuration chosen by ``lbf.protocol.select_family_config`` on
@@ -715,7 +748,7 @@ def family_table(
             every key count of the dataset (the set the break-even tables
             use); the column ``config_set`` states which set was used.
     """
-    records = _family_cells(df, baseline, common_configs_only)
+    records = _family_cells(df, baseline, common_configs_only, per_seed_data)
     return _frame(records, FAMILY_TABLE_COLUMNS)
 
 
@@ -731,7 +764,9 @@ def _n_star_range(rows: Sequence[Any], baseline: str) -> tuple[float, float, flo
     return float(np.median(stars)), min(stars), max(stars)
 
 
-def break_even_table(df: "pd.DataFrame", baseline: str = BASELINE_BLOOM) -> "pd.DataFrame":
+def break_even_table(
+    df: "pd.DataFrame", baseline: str = BASELINE_BLOOM, per_seed_data: Collection[str] = (),
+) -> "pd.DataFrame":
     """Break-even table: one row per (dataset, variant, family, target) for
     families run at three or more key counts, from ``lbf.protocol.break_even``
     on the family verdicts (configurations present at every key count), with
@@ -743,7 +778,7 @@ def break_even_table(df: "pd.DataFrame", baseline: str = BASELINE_BLOOM) -> "pd.
     """
     from lbf import protocol
 
-    cells = _family_cells(df, baseline, common_configs_only=True)
+    cells = _family_cells(df, baseline, common_configs_only=True, per_seed_data=per_seed_data)
     sweeps: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for cell in cells:
         sweeps.setdefault((cell["dataset"], cell["variant"], cell["family"], cell["eps_target"]), []).append(cell)
@@ -866,6 +901,7 @@ def _spread(positions: Sequence[float], gap: float) -> list[float]:
 
 def figure_pareto(
     df: "pd.DataFrame", path: Path, dataset: str, n: int, variant: str = VARIANT_STANDARD,
+    per_seed_data: Collection[str] = (),
 ) -> dict[str, int]:
     """Total bits against held-out FPR for one (dataset, n): every model and
     precision, the Bloom filter as built, and the analytic reference lines
@@ -897,7 +933,7 @@ def figure_pareto(
     part = part[part["n"] == int(n)]
     if part.empty:
         raise ValueError(f"no rows for dataset {dataset!r}, variant {variant!r}, n = {n}")
-    check_combinable(part, allow_mixed_eval_env=True)
+    check_combinable(part, allow_mixed_eval_env=True, per_seed_data=per_seed_data)
     ok = part[part["status"] == protocol.STATUS_OK]
     n = int(n)
 
@@ -1042,6 +1078,7 @@ def figure_ratio(
     target: str,
     baseline: str = BASELINE_BLOOM,
     variant: str = VARIANT_STANDARD,
+    per_seed_data: Collection[str] = (),
 ) -> dict[str, int]:
     """Ratio to the named baseline against key count for one (dataset,
     target), with break-even brackets and unresolved cells marked.
@@ -1086,7 +1123,9 @@ def figure_ratio(
 
     point, plus, minus = _check_baseline(baseline)
     part = _variant_rows(df, dataset, variant)
-    cells = [cell for cell in _family_cells(part, baseline, True) if cell["eps_target"] == target]
+    cells = [
+        cell for cell in _family_cells(part, baseline, True, per_seed_data) if cell["eps_target"] == target
+    ]
     if not cells:
         raise ValueError(f"no family rows for dataset {dataset!r}, variant {variant!r}, target {target}")
     families = sorted({cell["family"] for cell in cells})
@@ -1358,6 +1397,7 @@ def build(
     allow_mixed_eval_env: bool = False,
     experiment: str | None = None,
     config: Mapping[str, Any] | None = None,
+    per_seed_data: Collection[str] = (),
 ) -> dict[str, Path]:
     """Regenerate every aggregate from the run directories: the combined
     metrics CSV, the per-configuration, family and break-even tables (both
@@ -1383,7 +1423,10 @@ def build(
             (dataset, variant).
         config: a loaded config. Use only the rows of its experiment and
             require them to be exactly its grid under its config hash
-            (:func:`check_against_config`).
+            (:func:`check_against_config`). If its dataset is generated from
+            the run seed, the dataset's name is added to ``per_seed_data``.
+        per_seed_data: as :func:`check_combinable`; needed without a config
+            for an experiment on a dataset generated from the run seed.
 
     Returns:
         Output name -> path.
@@ -1396,8 +1439,11 @@ def build(
         lbf.PathPolicyError: an output directory violates the path policy of
             ``lbf.run.check_output_dir``.
     """
-    from lbf import run
+    from lbf import data, run
 
+    per_seed_data = set(per_seed_data)
+    if config is not None and data.dataset_is_seed_dependent(config["dataset"]):
+        per_seed_data.add(config["dataset"]["name"])
     runs_dir, results_dir, figures_dir = Path(runs_dir), Path(results_dir), Path(figures_dir)
     run.check_output_dir(results_dir, what="results directory")
     run.check_output_dir(figures_dir, what="figures directory")
@@ -1417,7 +1463,7 @@ def build(
     df = read_rows(files)
     if config is not None:
         check_against_config(df, config)
-    check_combinable(df, allow_mixed_eval_env)
+    check_combinable(df, allow_mixed_eval_env, per_seed_data)
 
     outputs: dict[str, Path] = {}
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -1434,24 +1480,27 @@ def build(
 
     table("env_pairs.csv", env_pair_counts(df))
     for baseline in BASELINES:
-        table(f"config_table.{baseline}.csv", config_table(df, baseline))
-        table(f"family_table.{baseline}.csv", family_table(df, baseline))
-        table(f"family_table.{baseline}.common.csv", family_table(df, baseline, common_configs_only=True))
-        table(f"break_even.{baseline}.csv", break_even_table(df, baseline))
+        table(f"config_table.{baseline}.csv", config_table(df, baseline, per_seed_data))
+        table(f"family_table.{baseline}.csv", family_table(df, baseline, per_seed_data=per_seed_data))
+        table(
+            f"family_table.{baseline}.common.csv",
+            family_table(df, baseline, common_configs_only=True, per_seed_data=per_seed_data),
+        )
+        table(f"break_even.{baseline}.csv", break_even_table(df, baseline, per_seed_data))
 
     for (dataset, variant), part in df.groupby(["dataset", "variant"], sort=True):
         stem = dataset if variant == VARIANT_STANDARD else f"{dataset}.{variant}"
         key_counts = sorted({int(n) for n in part["n"]})
         for n in key_counts:
             name = f"pareto.{stem}.n{n}.png"
-            figure_pareto(df, figures_dir / name, dataset, n, variant)
+            figure_pareto(df, figures_dir / name, dataset, n, variant, per_seed_data)
             outputs[name] = figures_dir / name
         if len(key_counts) >= 2 and (part["family"] != "").any():
             targets = sorted(set(part["eps_target"]), key=_target_value, reverse=True)
             for target in targets:
                 for baseline in BASELINES:
                     name = f"ratio.{stem}.{_target_tag(target)}.{baseline}.png"
-                    figure_ratio(df, figures_dir / name, dataset, target, baseline, variant)
+                    figure_ratio(df, figures_dir / name, dataset, target, baseline, variant, per_seed_data)
                     outputs[name] = figures_dir / name
         seed = min(int(s) for s in part["seed"])
         for n in key_counts:
@@ -1477,9 +1526,12 @@ def build(
 def main(argv: Sequence[str] | None = None) -> int:
     """Command line: ``python -m lbf.report --runs DIR --results DIR
     --figures DIR [--experiment NAME | --config FILE]
-    [--allow-mixed-eval-env]``. ``--experiment`` reports the rows of one
-    experiment; ``--config`` does the same for the experiment of a config
-    file and requires the rows to be exactly that config's grid. Prints one
+    [--allow-mixed-eval-env] [--per-seed-data DATASET ...]``. ``--experiment``
+    reports the rows of one experiment; ``--config`` does the same for the
+    experiment of a config file and requires the rows to be exactly that
+    config's grid. ``--per-seed-data`` names a dataset generated from the
+    run seed (one data digest per seed); with ``--config`` the config says
+    so and the option is not needed. Prints one
     output path per line. Exit status: 0; 2 for rows that must not be
     combined, a row set that is not the config's, a malformed file or a
     path-policy error."""
@@ -1491,6 +1543,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--figures", type=Path, required=True)
     parser.add_argument("--allow-mixed-eval-env", action="store_true")
+    parser.add_argument("--per-seed-data", action="append", default=[], metavar="DATASET")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--experiment", default=None)
     selection.add_argument("--config", type=Path, default=None)
@@ -1503,7 +1556,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = run.load_config(args.config)
         outputs = build(
             args.runs, args.results, args.figures, args.allow_mixed_eval_env,
-            experiment=args.experiment, config=config,
+            experiment=args.experiment, config=config, per_seed_data=args.per_seed_data,
         )
     except (AggregationError, lbf.FormatError, lbf.PathPolicyError, FileNotFoundError) as error:
         print(f"lbf.report: {type(error).__name__}: {error}", file=sys.stderr)

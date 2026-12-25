@@ -1318,6 +1318,37 @@ def test_runs_on_a_replaced_stored_dataset_are_not_resumed(tmp_path, one_worker_
     assert driver.drive(config_path, workers=1) == driver.EXIT_CONFIG
 
 
+def test_the_report_of_a_dataset_generated_from_the_run_seed(tmp_path, one_worker_run, in_process_driver):
+    # A dataset drawn anew for every seed: the seeds of one cell carry
+    # different data digests, and the report still forms the cell.
+    config = small_config(name="perseed", seeds=[1, 2], key_counts=[200])
+    config["dataset"] = dict(config["dataset"], data_seed="run")
+    config_path = write_config(tmp_path, config, "perseed.json")
+    out = tmp_path / "out"
+    driver = in_process_driver(out)
+    assert driver.main(["--config", str(config_path), "--workers", "2", "--report"]) == 0
+    results = out / "results" / "perseed"
+    frame = report.read_rows(results / "metrics.csv")
+    assert sorted(frame["seed"]) == [1, 2] and len(set(frame["data_sha256"])) == 2
+    with open(results / "config_table.bloom.csv", newline="") as handle:
+        (cell,) = list(csv.DictReader(handle))
+    assert cell["seeds"] == "1 2" and cell["n_seeds"] == "2"
+    assert (out / "figures" / "perseed" / "pareto.syn.n200.png").exists()
+
+    # Without the config the dataset has to be named; unnamed, the strict rule holds.
+    runs = out / "runs"
+    with pytest.raises(report.AggregationError, match="different data digests"):
+        report.build(runs, tmp_path / "r1", tmp_path / "f1", experiment="perseed")
+    assert not (tmp_path / "r1" / "metrics.csv").exists()
+    named = report.build(runs, tmp_path / "r2", tmp_path / "f2", experiment="perseed", per_seed_data=["syn"])
+    assert (tmp_path / "r2" / "config_table.bloom.csv").read_bytes() == (results / "config_table.bloom.csv").read_bytes()
+    assert sorted(named) == sorted(path.name for path in [*results.iterdir(), *(out / "figures" / "perseed").iterdir()])
+    arguments = ["--runs", str(runs), "--results", str(tmp_path / "r3"), "--figures", str(tmp_path / "f3"),
+                 "--experiment", "perseed"]
+    assert report.main(arguments) == 2
+    assert report.main([*arguments, "--per-seed-data", "syn"]) == 0
+
+
 def test_the_driver_builds_the_report_only_for_a_complete_experiment(tmp_path, one_worker_run, in_process_driver):
     config_path = write_config(tmp_path, small_config())
     out = tmp_path / "out"

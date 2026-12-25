@@ -304,6 +304,49 @@ def test_rows_of_two_versions_of_a_dataset_are_not_pooled(tmp_path):
         report.check_combinable(frame)
 
 
+def test_a_dataset_generated_from_the_run_seed_has_one_digest_per_seed(tmp_path):
+    # Three seeds of one experiment on a dataset that is drawn anew for every
+    # seed: three data digests, one per seed.
+    digests = {101: "6" * 64, 102: "7" * 64, 103: "8" * 64}
+    rows = [with_ratio(0.9, seed=seed, data_sha256=digest) for seed, digest in digests.items()]
+    frame = frame_of(tmp_path, rows)
+    # Without the declaration the strict rule holds, everywhere.
+    _refused_everywhere(tmp_path, frame, "different data digests")
+    # Declared, the rows of the seeds form one cell.
+    report.check_combinable(frame, per_seed_data=["ds"])
+    for baseline in report.BASELINES:
+        (record,) = records(report.config_table(frame, baseline, per_seed_data={"ds"}))
+        assert record["seeds"] == "101 102 103" and record["n_seeds"] == 3
+        strict = frame_of(tmp_path, [with_ratio(0.9, seed=seed) for seed in digests])
+        (expected,) = records(report.config_table(strict, baseline))
+        assert record == expected
+        assert records(report.family_table(frame, baseline, per_seed_data=("ds",))) == \
+            records(report.family_table(strict, baseline))
+        assert records(report.family_table(frame, baseline, True, per_seed_data=("ds",))) == \
+            records(report.family_table(strict, baseline, True))
+        assert records(report.break_even_table(frame, baseline, per_seed_data=("ds",))) == \
+            records(report.break_even_table(strict, baseline))
+    counts = report.figure_pareto(frame, tmp_path / "p.png", "ds", 1000, per_seed_data=("ds",))
+    assert counts["cells"] == 3 and (tmp_path / "p.png").exists()
+    # The declaration is per dataset name: it does not cover another dataset.
+    with pytest.raises(report.AggregationError, match="different data digests"):
+        report.check_combinable(frame, per_seed_data=["other"])
+    # Two digests under one seed are still refused, everywhere.
+    doubled = frame_of(tmp_path, rows + [with_ratio(0.9, seed=103, model="gru_e8_h8", data_sha256="9" * 64)])
+    with pytest.raises(report.AggregationError, match="seed 103: rows of 2 different data digests"):
+        report.check_combinable(doubled, per_seed_data=["ds"])
+    for table in (report.config_table, report.family_table, report.break_even_table):
+        with pytest.raises(report.AggregationError, match="seed 103"):
+            table(doubled, per_seed_data=["ds"])
+    with pytest.raises(report.AggregationError, match="seed 103"):
+        report.figure_pareto(doubled, tmp_path / "q.png", "ds", 1000, per_seed_data=["ds"])
+    assert not (tmp_path / "q.png").exists()
+    # The other rules are unchanged for a declared dataset.
+    mixed = frame_of(tmp_path, rows + [with_ratio(0.9, seed=104, data_sha256="9" * 64, code_hash="9" * 64)])
+    with pytest.raises(report.AggregationError, match="result-code"):
+        report.check_combinable(mixed, per_seed_data=["ds"])
+
+
 def test_rows_of_two_split_types_are_not_pooled(tmp_path):
     frame = frame_of(tmp_path, [with_ratio(0.9), with_ratio(0.9, seed=102, split_type="item")])
     _refused_everywhere(tmp_path, frame, "split types")
